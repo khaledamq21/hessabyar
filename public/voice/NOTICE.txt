@@ -1,0 +1,10 @@
+Offline Persian voice pack — third-party components
+
+* Vosk (speech recognition toolkit) and vosk-browser (WebAssembly build) — Apache License 2.0
+  https://github.com/alphacep/vosk-api  ·  https://github.com/ccoreilly/vosk-browser
+  Contains Kaldi (Apache 2.0), OpenFst (Apache 2.0) and libarchive (BSD) compiled to WebAssembly.
+* vosk-model-small-fa-0.5 (Persian acoustic and language model) — Apache License 2.0, Alpha Cephei Inc.
+  https://alphacephei.com/vosk/models
+* The DEFLATE decoder in vosk-worker.js follows the algorithm of "tinf" by Jørgen Ibsen (zlib licence).
+
+The whole recogniser runs inside the browser; no audio is sent anywhere.

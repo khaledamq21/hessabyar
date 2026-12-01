@@ -1,0 +1,7 @@
+{
+  "name": "دفتر حساب",
+  "description": "حسابداری شخصی و کسب‌وکار کوچک",
+  "requestFramePermissions": [
+    "microphone"
+  ]
+}
