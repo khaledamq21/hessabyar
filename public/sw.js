@@ -3,7 +3,7 @@
    immediately and refreshed in the background (stale-while-revalidate), so a
    new version is picked up on the next launch. Bump VERSION on every release. */
 'use strict';
-const VERSION = 'daftar-v21';
+const VERSION = 'daftar-v24';
 const SHELL = [
   './',
   './index.html',
@@ -44,9 +44,10 @@ self.addEventListener('activate', (e) => {
 
 self.addEventListener('fetch', (e) => {
   const req = e.request;
-  if (req.method !== 'GET' || new URL(req.url).origin !== self.location.origin) return;
-  // the voice pack is big and versioned by file name: the page keeps it in its own cache, the worker must not revalidate it on every visit
-  if (new URL(req.url).pathname.indexOf('/voice/') > -1) return;
+  const reqUrl = new URL(req.url);
+  if (req.method !== 'GET' || reqUrl.origin !== self.location.origin) return;
+  // the voice pack is big and versioned by file name; API calls must always hit network
+  if (reqUrl.pathname.indexOf('/voice/') > -1 || reqUrl.pathname.indexOf('/api/') === 0) return;
   e.respondWith(
     caches.open(VERSION).then((cache) =>
       cache.match(req, { ignoreSearch: true }).then((hit) => {

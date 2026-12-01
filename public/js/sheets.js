@@ -41,7 +41,8 @@ function renderTxSheetOverlay() {
   const val = storeAmt(s.amount);
   const acc = state.accounts.find((a) => a.id === s.accountId);
   const per = state.people.find((p) => p.id === s.personId);
-  const overdraft = TYPES[s.type].sign < 0 && acc && val > acc.balance;
+  const costVal = isSale ? storeAmt(s.costPrice) : 0;
+  const overdraft = acc && ((TYPES[s.type].sign < 0 && val > acc.balance) || (isSale && costVal > acc.balance));
   const color = tone(s.type);
   const accLabel = (a) => a.bank.replace('بانک ', '');
   const amt = (v) => (v ? fmtIn(parseInt(toEn(v), 10)) : '');
@@ -74,7 +75,8 @@ function renderTxSheetOverlay() {
       <div class="amt-compact"><div class="cap">قیمت فروش</div>
         <input data-field="sheet.amount" data-format="amount" value="${amt(s.amount)}" inputmode="numeric" placeholder="۰" style="color:var(--pos)"></div>
     </div>
-    <div id="sh-profit" style="text-align:center;font-size:12px;font-weight:600;margin-top:6px;color:${profit == null ? 'var(--mut)' : profit > 0 ? 'var(--pos)' : 'var(--neg)'}">${profit == null ? 'سود پس از وارد کردن هر دو قیمت محاسبه می‌شود' : 'سود ' + fmt(profit) + ' ' + esc(cur())}</div>`;
+    <div id="sh-profit" style="text-align:center;font-size:12px;font-weight:600;margin-top:6px;color:${profit == null ? 'var(--mut)' : profit > 0 ? 'var(--pos)' : 'var(--neg)'}">${profit == null ? 'سود پس از وارد کردن هر دو قیمت محاسبه می‌شود' : 'سود ' + fmt(profit) + ' ' + esc(cur())}</div>
+    <div id="sh-over" style="text-align:center;font-size:11px;font-weight:600;color:var(--neg);margin-top:4px;${overdraft ? '' : 'display:none'}">قیمت خرید بیشتر از موجودی حساب است</div>`;
   } else {
     out += `<div class="amt-compact swap" data-once="amt-one">
       <div class="cap">مبلغ (${esc(cur())})</div>
@@ -130,7 +132,7 @@ function renderTxSheetOverlay() {
     for (let i = 0; i < lead; i++) out += '<span></span>';
     for (let d = 1; d <= days; d++) {
       const isSel = s.calY === s.jy && s.calM === s.jm && d === s.jd;
-      out += `<button style="height:32px;border-radius:10px;font-size:12.5px;font-weight:600;background:${isSel ? 'var(--pri)' : 'var(--chip)'};color:${isSel ? 'var(--bg)' : 'var(--ink)'}" data-action="pickCalDay" data-day="${d}">${faDigits(d)}</button>`;
+      out += `<button style="height:36px;border-radius:10px;font-size:13px;font-weight:600;background:${isSel ? 'var(--pri)' : 'var(--chip)'};color:${isSel ? 'var(--bg)' : 'var(--ink)'}" data-action="pickCalDay" data-day="${d}">${faDigits(d)}</button>`;
     }
     out += '</div></div>';
   }
@@ -428,8 +430,12 @@ function renderDetailOverlay() {
     ${t.note ? `<div style="display:flex;align-items:flex-start;gap:10px;padding:13px 16px"><span class="subtle" style="flex:0 0 78px">یادداشت</span><span style="flex:1 1 auto;min-width:0;font-size:13px;font-weight:500;line-height:21px;word-break:break-word">${esc(t.note)}</span></div>` : ''}
   </div>`;
 
+  const parentSale = t.autoFor ? state.txs.find((x) => x.id === t.autoFor) : null;
+  if (parentSale) {
+    out += `<div style="margin-top:12px;padding:9px 12px;border-radius:12px;background:var(--chip);font-size:11.5px;color:var(--mut);text-align:center;line-height:18px">این واریز به‌صورت خودکار همراه «${esc(parentSale.title)}» ثبت شده است.</div>`;
+  }
   out += `<div style="display:flex;gap:10px;margin-top:16px">
-    <button class="big-btn" style="flex:1 1 0" data-action="openEditSheet" data-id="${t.id}">ویرایش</button>
+    <button class="big-btn" style="flex:1 1 0" data-action="openEditSheet" data-id="${parentSale ? parentSale.id : t.id}">${parentSale ? 'ویرایش فروش اصلی' : 'ویرایش'}</button>
     <button class="ghost-btn" style="flex:0 0 118px;color:var(--neg)" data-action="deleteDetailTx">${d.confirmDelete ? 'مطمئنید؟' : 'حذف'}</button>
   </div>`;
   out += '</div></div>';
@@ -483,7 +489,7 @@ function renderSmsBatchOverlay() {
   const live = liveAccounts();
   const curName = esc(cur());
 
-  let out = '<div class="overlay" data-ov="smsbatch"><div class="scrim" data-action="smsBatchClose"></div><div class="sheet" style="max-height:88vh;display:flex;flex-direction:column">';
+  let out = '<div class="overlay" data-ov="smsbatch"><div class="scrim" data-action="smsBatchClose"></div><div class="sheet" style="max-height:90dvh;max-height:calc(var(--vvh, 100dvh) - 16px);display:flex;flex-direction:column">';
   out += '<div class="handle"></div>';
   out += `<div class="sheet-title">
     <div>
@@ -502,7 +508,7 @@ function renderSmsBatchOverlay() {
   if (b.extraOpen) {
     out += `<div class="plain-card" style="padding:12px;margin-bottom:12px;background:var(--card2);border-color:var(--pri)">
       <div style="font-size:12px;font-weight:600;color:var(--pri);margin-bottom:6px">چسباندن پیامک‌های بانکی جدید</div>
-      <textarea class="inl autogrow" data-field="smsBatch.extraText" rows="3" style="height:76px;font-size:12.5px" placeholder="متن پیامک‌های جدید را اینجا بچسبانید...">${esc(b.extraText || '')}</textarea>
+      <textarea class="inl autogrow" data-field="smsBatch.extraText" rows="3" style="height:82px;font-size:16px" placeholder="متن پیامک‌های جدید را اینجا بچسبانید...">${esc(b.extraText || '')}</textarea>
       <div style="display:flex;gap:8px;margin-top:8px;justify-content:flex-end">
         <button class="chip sm" data-action="smsToggleExtra">انصراف</button>
         <button class="chip sm on" data-action="smsAppendExtra">افزودن به لیست</button>
@@ -562,16 +568,16 @@ function renderSmsBatchOverlay() {
         </div>
 
         <div style="display:flex;align-items:flex-start;gap:8px">
-          <span style="font-size:11.5px;color:var(--mut);flex:0 0 50px;padding-top:6px">طرف:</span>
+          <span style="font-size:11.5px;color:var(--mut);flex:0 0 50px;padding-top:8px">طرف:</span>
           <div style="flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:6px">
-            <input class="inl" data-action-input="smsBatchQuery" data-key="${it.key}" value="${esc(it.query || '')}" placeholder="جستجو یا افزودن طرف حساب…" autocomplete="off" style="background:var(--chip);border:1px solid var(--line);border-radius:10px;padding:6px 10px;font-size:12px;color:var(--ink)">
+            <input class="inl" data-action-input="smsBatchQuery" data-key="${it.key}" value="${esc(it.query || '')}" placeholder="جستجو یا افزودن طرف حساب…" autocomplete="off" style="background:var(--chip);border:1px solid var(--line);border-radius:10px;padding:7px 10px;font-size:16px;color:var(--ink)">
             <div class="sms-batch-party-results" data-batch-party="${it.key}">${smsBatchPartyHtml(it)}</div>
           </div>
         </div>
 
         ${isWd ? `<div style="display:flex;align-items:center;gap:8px">
           <span style="font-size:11.5px;color:var(--mut);flex:0 0 50px">دسته:</span>
-          <select class="inl" data-action-change="smsBatchSetCat" data-key="${it.key}" style="flex:1 1 auto;background:var(--chip);border:1px solid var(--line);border-radius:10px;padding:6px 10px;font-size:12px;color:var(--ink)">
+          <select class="inl" data-action-change="smsBatchSetCat" data-key="${it.key}" style="flex:1 1 auto;background:var(--chip);border:1px solid var(--line);border-radius:10px;padding:7px 10px;font-size:16px;color:var(--ink)">
             <option value="">بدون دسته</option>
             ${CAT_LIST.map((c) => `<option value="${esc(c)}" ${it.category === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
           </select>
@@ -579,7 +585,7 @@ function renderSmsBatchOverlay() {
 
         <div style="display:flex;align-items:center;gap:8px">
           <span style="font-size:11.5px;color:var(--mut);flex:0 0 50px">یادداشت:</span>
-          <input class="inl" data-action-input="smsBatchSetNote" data-key="${it.key}" value="${esc(it.note)}" placeholder="اختیاری..." style="flex:1 1 auto;background:var(--chip);border:1px solid var(--line);border-radius:10px;padding:6px 10px;font-size:12px;color:var(--ink)">
+          <input class="inl" data-action-input="smsBatchSetNote" data-key="${it.key}" value="${esc(it.note)}" placeholder="اختیاری..." style="flex:1 1 auto;background:var(--chip);border:1px solid var(--line);border-radius:10px;padding:7px 10px;font-size:16px;color:var(--ink)">
         </div>
 
         <div style="font-size:11px;color:var(--mut);direction:ltr;text-align:right;opacity:.7;padding-top:4px">
@@ -617,7 +623,7 @@ function renderStatementOverlay() {
   // Debtor = Red (--neg), Creditor = Green (--pos)
   const statusColor = st.finalBalance === 0 ? 'var(--mut)' : (isDebtor ? 'var(--neg)' : 'var(--pos)');
 
-  let out = '<div class="overlay" data-ov="statement"><div class="scrim" data-action="closeStatement"></div><div class="sheet" style="max-height:90vh;display:flex;flex-direction:column">';
+  let out = '<div class="overlay" data-ov="statement"><div class="scrim" data-action="closeStatement"></div><div class="sheet" style="max-height:90dvh;max-height:calc(var(--vvh, 100dvh) - 16px);display:flex;flex-direction:column">';
   out += '<div class="handle"></div>';
   out += `<div class="sheet-title">
     <div>
@@ -662,8 +668,8 @@ function renderStatementOverlay() {
   </div>`;
 
   // Transaction table preview
-  out += '<div style="flex:1 1 auto;overflow-y:auto;border-radius:14px;border:1px solid var(--line);background:var(--card);overflow-x:auto">';
-  out += `<table style="width:100%;border-collapse:collapse;font-size:12px;text-align:right">
+  out += '<div style="flex:1 1 auto;overflow-y:auto;border-radius:14px;border:1px solid var(--line);background:var(--card);overflow-x:auto;-webkit-overflow-scrolling:touch">';
+  out += `<table style="width:100%;min-width:400px;border-collapse:collapse;font-size:12px;text-align:right">
     <thead>
       <tr style="background:var(--chip);color:var(--mut);border-bottom:1px solid var(--line)">
         <th style="padding:8px 10px;font-weight:600">تاریخ</th>

@@ -291,7 +291,8 @@ function smsBuildBatchItem(d, idx) {
   const top = d.suggest && d.suggest[0];
   const strong = top && (top.why === 'پیش‌تر برای همین طرف انتخاب شد' || top.why === 'نام در پیامک');
   const personId = strong ? top.id : 0;
-  const catGuess = d.type === 'برداشت' && typeof nluCategory === 'function' ? (nluCategory(d.raw) || '') : '';
+  const catHit = d.type === 'برداشت' && typeof nluCategory === 'function' ? nluCategory(d.raw) : null;
+  const catGuess = catHit && catHit.cat ? catHit.cat : '';
   return {
     key: d.id + '-' + idx + '-' + uid(),
     id: d.id,

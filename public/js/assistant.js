@@ -52,7 +52,13 @@ function dayWords(jy, jm, jd) {
 const partyOf = (id) => state.people.find((p) => p.id === id) || null;
 const cardOf = (id) => state.accounts.find((a) => a.id === id) || null;
 function makeParty(name, role, accountId) {
-  const p = { id: uid(), name: String(name).trim(), role: role || 'دیگر', opening: 0, balance: 0, internal: false, archived: false, accountId: accountId || activeAccId() };
+  const clean = String(name || '').trim();
+  const accId = accountId || activeAccId();
+  const fold = (v) => (typeof nluFold === 'function' ? nluFold(v) : (typeof normPeopleText === 'function' ? normPeopleText(v) : String(v || '').trim()));
+  const nf = fold(clean);
+  const existing = state.people.find((x) => !x.internal && !x.archived && x.accountId === accId && fold(x.name) === nf);
+  if (existing) return existing;
+  const p = { id: uid(), name: clean, role: role || 'دیگر', opening: 0, balance: 0, internal: false, archived: false, accountId: accId };
   state.people.push(p); recalc(); save();
   return p;
 }

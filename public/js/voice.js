@@ -1,7 +1,9 @@
-/* دفتر حساب — Voice: two engines behind one microphone button.
-   Online: the browser's own speech recognition (Chrome, Android). Offline: Vosk compiled to WebAssembly with a Persian model —
-   the only thing that understands Persian on an iPhone, where Safari has no Persian recognition at all.
-   The offline model (about 62 MB) is downloaded once, kept in the browser's cache storage and runs entirely on the phone.
+/* دفتر حساب — Voice: Hybrid AI (Online Cloud Gemini + Strengthened Offline Vosk WASM).
+   Unified 16 kHz anti-aliased capture works across iPhone/iPad Safari (PWA), Android, and Desktop:
+   - Online: streams captured 16 kHz mono WAV + context hints to /api/voice/transcribe (gemini-3.5-transcribe),
+     with browser SpeechRecognition fallback when server AI is unconfigured on supported browsers.
+   - Offline: Vosk WebAssembly with Dual Recognizer (contextual grammar + open N-best), FindWord vocab check,
+     pre-roll ring buffer, trailing silence padding, and Persian ASR phonetic repair.
    Classic script sharing one global scope with the other files in js/ (loaded in order by index.html). */
 'use strict';
 
@@ -10,7 +12,6 @@ const VOICE_CACHE = 'daftar-voice-fa-v1';
 const VOICE_DIR = 'voice/';
 const VOICE_FLAG = 'daftar-voice-loading';
 const voiceUrl = (p) => new URL(VOICE_DIR + p, document.baseURI).href;
-// If the pack is not next to the app, the unpacked model can be fetched from a public copy of it (only when the person agrees)
 const VOICE_MIRROR = {
   base: 'https://raw.githubusercontent.com/sanadgol83/Voice-assistant-plus/main/vosk-model-small-fa-0.5/',
   files: [['am/final.mdl', 19548365], ['conf/mfcc.conf', 82], ['conf/model.conf', 289], ['graph/Gr.fst', 51218235], ['graph/HCLr.fst', 58550234], ['graph/disambig_tid.int', 130],
@@ -21,25 +22,30 @@ const VOICE_MIRROR = {
 const VOICE = {
   worker: null, ready: false, loading: null, loadPct: 0, loadMs: 0, heap: 0, waiters: [],
   pack: { known: false, installed: false, bytes: 0 }, dl: { active: false, pct: 0, msg: '', err: '', mirror: false },
+  cloud: { checked: false, available: false, checking: false, model: 'gemini-3.5-transcribe' },
+  vocabMap: {}, vocabCan: null,
   hasLocal: null,
-  session: null, idle: null, crashed: false, used: false, test: null, seq: 0, preferOffline: false, showDiag: false, testRec: null, noNative: false
+  session: null, idle: null, crashed: false, used: false, test: null, seq: 0, preferOffline: false, showDiag: false, testRec: null, noNative: false,
+  _holdAt: 0, _holdActive: false, _suppressClickUntil: 0
 };
-const voiceSR = () => window.SpeechRecognition || window.webkitSpeechRecognition;
-// AudioContext.resume() never answers if the browser refuses to start audio: do not wait for it for ever
+const voiceSR = () => (typeof window !== 'undefined' ? (window.SpeechRecognition || window.webkitSpeechRecognition) : null);
+
 async function voiceStartAudio(ac, ms) {
   if (!ac) return false;
   try {
-    // «suspended» (not started yet) and «interrupted» (iOS parks the audio while its permission dialog is up) both need a resume()
     if (ac.state !== 'running' && ac.resume) await Promise.race([ac.resume().catch(() => {}), new Promise((r) => setTimeout(r, ms || 1500))]);
   } catch (e) { /* ignore */ }
   return ac.state === 'running';
 }
 function voiceEnv() {
+  const nav = typeof navigator !== 'undefined' ? navigator : {};
+  const win = typeof window !== 'undefined' ? window : {};
   return {
     ios: typeof isIOS === 'function' && isIOS(), standalone: typeof isStandalone === 'function' && isStandalone(),
-    secure: window.isSecureContext !== false, media: !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia),
+    secure: win.isSecureContext !== false, media: !!(nav.mediaDevices && nav.mediaDevices.getUserMedia),
     sr: !!voiceSR(), wasm: typeof WebAssembly === 'object' && typeof WebAssembly.instantiate === 'function',
-    cache: 'caches' in window, ac: !!(window.AudioContext || window.webkitAudioContext), worker: typeof Worker === 'function'
+    cache: typeof caches !== 'undefined' && 'caches' in win,
+    ac: !!(win.AudioContext || win.webkitAudioContext), worker: typeof Worker === 'function'
   };
 }
 const VOICE_MSG = {
@@ -52,17 +58,152 @@ const VOICE_MSG = {
   noworker: 'این مرورگر اجرای پس‌زمینه (Worker) را پشتیبانی نمی‌کند.',
   crashed: 'دفعهٔ قبل آماده‌سازی صدا با کمبود حافظه بسته شد. روی گوشی‌های قدیمی‌تر (کمتر از ۴ گیگابایت حافظه) ممکن است شدنی نباشد. می‌توانید یک بار دیگر امتحان کنید.',
   nospace: 'فضای کافی برای بستهٔ صدا (حدود ۶۲ مگابایت) روی گوشی نیست.',
-  net: 'دانلود قطع شد. دوباره بزنید؛ از همان‌جا ادامه می‌دهد.',
+  net: 'ارتباط شبکه برقرار نشد یا قطع شد.',
   hash: 'فایل دانلودشده سالم نبود؛ دوباره امتحان کنید.',
   nospeech: 'صدایی نشنیدم؛ دوباره امتحان کنید.',
   unclear: 'خوب متوجه نشدم؛ دوباره بگویید یا بنویسید.',
-  offline: 'برای صدای آنلاین اینترنت لازم است.',
+  offline: 'برای تشخیص آنلاین اینترنت لازم است.',
+  nocloud: 'سرویس هوش مصنوعی آنلاین روی سرور فعال نیست؛ از حالت آفلاین استفاده کنید یا تنظیمات سرور را بررسی کنید.',
   noinet: 'برای دانلود بستهٔ صدا اینترنت لازم است؛ وقتی وصل شدید دوباره بزنید.',
   lang: 'این مرورگر گفتار فارسی را نمی‌فهمد.',
   busy: 'میکروفن الان در دسترس نیست.'
 };
 const voiceErr = (code, detail) => { const e = new Error(VOICE_MSG[code] || String(detail || code)); e.code = code; e.detail = detail; return e; };
-function voiceLog(...a) { try { if (window.__voiceDebug) console.log('[voice]', ...a); } catch (e) { /* ignore */ } }
+function voiceLog(...a) { try { if (typeof window !== 'undefined' && window.__voiceDebug) console.log('[voice]', ...a); } catch (e) { /* ignore */ } }
+
+/* ============================== 16 kHz DSP, Pre-Roll, WAV & Cloud Health ============================== */
+function voiceDownsample16k(input, srcRate) {
+  const len = input ? input.length : 0;
+  if (!len) return new Float32Array(0);
+  // 1. Remove DC offset so microphone electrical bias does not inflate RMS or skew MFCCs
+  let mean = 0;
+  for (let i = 0; i < len; i++) mean += input[i];
+  mean /= len;
+
+  const rate = srcRate || 16000;
+  if (Math.abs(rate - 16000) < 100) {
+    const out = new Float32Array(len);
+    for (let i = 0; i < len; i++) {
+      const v = input[i] - mean;
+      out[i] = v > 1 ? 1 : v < -1 ? -1 : v;
+    }
+    return out;
+  }
+
+  // 2. Anti-alias moving-average pre-filter before decimation/interpolation to 16 kHz
+  const ratio = rate / 16000;
+  const outLen = Math.max(1, Math.round(len / ratio));
+  const out = new Float32Array(outLen);
+  const rad = ratio > 1.2 ? Math.max(1, Math.floor(ratio * 0.5)) : 0;
+  for (let i = 0; i < outLen; i++) {
+    const pos = i * ratio;
+    let val;
+    if (rad > 0) {
+      const center = Math.round(pos);
+      const a = Math.max(0, center - rad);
+      const b = Math.min(len - 1, center + rad);
+      let acc = 0;
+      for (let k = a; k <= b; k++) acc += input[k] - mean;
+      val = acc / (b - a + 1);
+    } else {
+      const idx = Math.floor(pos);
+      const frac = pos - idx;
+      const v0 = (input[idx] || 0) - mean;
+      const v1 = (input[Math.min(len - 1, idx + 1)] || 0) - mean;
+      val = v0 + (v1 - v0) * frac;
+    }
+    out[i] = val > 1 ? 1 : val < -1 ? -1 : val;
+  }
+  return out;
+}
+
+function voiceSilence16k(ms) {
+  const samples = Math.max(0, Math.round(16000 * (ms || 400) / 1000));
+  return new Float32Array(samples);
+}
+
+function voiceEncodeWav(chunks16k, sampleRate) {
+  const sr = sampleRate || 16000;
+  const list = Array.isArray(chunks16k) ? chunks16k : [chunks16k];
+  let totalSamples = 0;
+  for (let i = 0; i < list.length; i++) {
+    if (list[i]) totalSamples += list[i].length;
+  }
+  const dataBytes = totalSamples * 2;
+  const buf = new ArrayBuffer(44 + dataBytes);
+  const view = new DataView(buf);
+  const writeStr = (off, str) => { for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i)); };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + dataBytes, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true); // PCM chunk size
+  view.setUint16(20, 1, true);  // PCM format
+  view.setUint16(22, 1, true);  // mono
+  view.setUint32(24, sr, true);
+  view.setUint32(28, sr * 2, true); // byte rate
+  view.setUint16(32, 2, true);  // block align
+  view.setUint16(34, 16, true); // bits per sample
+  writeStr(36, 'data');
+  view.setUint32(40, dataBytes, true);
+
+  let offset = 44;
+  for (let c = 0; c < list.length; c++) {
+    const ch = list[c];
+    if (!ch) continue;
+    for (let i = 0; i < ch.length; i++) {
+      let s = ch[i];
+      if (s > 1) s = 1;
+      else if (s < -1) s = -1;
+      view.setInt16(offset, s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff), true);
+      offset += 2;
+    }
+  }
+  return buf;
+}
+
+function voiceArrayBufToBase64(buf) {
+  const bytes = new Uint8Array(buf);
+  const chunkSize = 0x8000;
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const sub = bytes.subarray(i, i + chunkSize);
+    bin += String.fromCharCode.apply(null, sub);
+  }
+  return btoa(bin);
+}
+
+async function voiceCloudCheck(force) {
+  if (typeof fetch !== 'function') return VOICE.cloud;
+  if (VOICE.cloud.checking && !force) return VOICE.cloud;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    VOICE.cloud.checked = true;
+    VOICE.cloud.available = false;
+    return VOICE.cloud;
+  }
+  VOICE.cloud.checking = true;
+  try {
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    const t = ctrl ? setTimeout(() => ctrl.abort(), 3500) : null;
+    const res = await fetch('/api/voice/health', { cache: 'no-store', signal: ctrl ? ctrl.signal : undefined });
+    if (t) clearTimeout(t);
+    if (res.ok) {
+      const data = await res.json();
+      VOICE.cloud.available = !!(data && data.available);
+      if (data && data.model) VOICE.cloud.model = data.model;
+    } else {
+      VOICE.cloud.available = false;
+    }
+    VOICE.cloud.checked = true;
+  } catch (e) {
+    VOICE.cloud.available = false;
+    VOICE.cloud.checked = true;
+  } finally {
+    VOICE.cloud.checking = false;
+    voicePaint(true);
+  }
+  return VOICE.cloud;
+}
 
 /* ============================== the downloaded pack ============================== */
 async function voiceProbeLocal() {
@@ -82,7 +223,7 @@ async function voiceProbeLocal() {
   return VOICE.hasLocal;
 }
 async function voicePackCheck() {
-  if (!('caches' in window)) { VOICE.pack = { known: true, installed: false, unsupported: true, bytes: 0 }; return VOICE.pack; }
+  if (typeof caches === 'undefined') { VOICE.pack = { known: true, installed: false, unsupported: true, bytes: 0 }; return VOICE.pack; }
   const shouldProbe = typeof state !== 'undefined' && state && (state.route === 'voiceSettings' || state.route === 'smart');
   try {
     const cache = await caches.open(VOICE_CACHE);
@@ -110,14 +251,13 @@ async function voicePackCheck() {
 }
 async function voiceSha256(u8) {
   try {
-    if (!(window.crypto && crypto.subtle && crypto.subtle.digest)) return null;
+    if (!(typeof crypto !== 'undefined' && crypto.subtle && crypto.subtle.digest)) return null;
     const d = new Uint8Array(await crypto.subtle.digest('SHA-256', u8));
     let h = '';
     for (let i = 0; i < d.length; i++) h += (d[i] < 16 ? '0' : '') + d[i].toString(16);
     return h;
   } catch (e) { return null; }
 }
-// One part, streamed so the progress bar moves; three tries
 async function voiceFetchBytes(url, expected, onBytes) {
   let lastErr = null;
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -145,19 +285,17 @@ async function voiceFetchBytes(url, expected, onBytes) {
   }
   throw lastErr && lastErr.code ? lastErr : voiceErr('net', lastErr && lastErr.message);
 }
-// mirror: true → fetch the unpacked model from the public copy instead of parts next to the app
 async function voicePackDownload(opt) {
   opt = opt || {};
   const D = VOICE.dl;
   if (D.active) return false;
   Object.assign(D, { active: true, pct: 0, msg: 'آماده‌سازی دانلود…', err: '', detail: '', cancel: false, mirror: !!opt.mirror });
   voicePaint(true);
-  // keep the screen on while it downloads: a phone that locks itself would cut the download
   let wake = null;
   try { if (navigator.wakeLock && navigator.wakeLock.request) wake = await navigator.wakeLock.request('screen'); } catch (e) { wake = null; }
   const unwake = () => { try { if (wake && wake.release) wake.release(); } catch (e) { /* ignore */ } wake = null; };
   try {
-    if (!('caches' in window)) throw voiceErr('nopack', 'no Cache Storage');
+    if (typeof caches === 'undefined') throw voiceErr('nopack', 'no Cache Storage');
     if (navigator.onLine === false) throw voiceErr('noinet');
     try { if (navigator.storage && navigator.storage.estimate) { const e = await navigator.storage.estimate(); if (e.quota && e.usage != null && e.quota - e.usage < 190e6) throw voiceErr('nospace'); } } catch (e) { if (e.code) throw e; }
     const cache = await caches.open(VOICE_CACHE);
@@ -213,7 +351,7 @@ async function voicePackDownload(opt) {
 }
 async function voicePackRemove() {
   voiceTerminate();
-  try { await caches.delete(VOICE_CACHE); } catch (e) { /* ignore */ }
+  try { if (typeof caches !== 'undefined') await caches.delete(VOICE_CACHE); } catch (e) { /* ignore */ }
   VOICE.pack = { known: true, installed: false, bytes: 0 };
   VOICE.dl = { active: false, pct: 0, msg: '', err: '', mirror: false };
   voicePaint(true);
@@ -231,11 +369,9 @@ function voiceWorkerMsg(m) {
   if (m.ev === 'file') { VOICE.parts = (VOICE.parts || 0) + 1; if (m.native) VOICE.nativeParts = (VOICE.nativeParts || 0) + 1; }
   if (m.ev === 'error') {
     voiceLog('worker error', m);
-    const i = VOICE.waiters.findIndex((w) => !w.pred || w.ev === 'error' || (m.cmd && w.ev === m.cmd));
     const fail = VOICE.waiters.splice(0, VOICE.waiters.length);
     fail.forEach((w) => { clearTimeout(w.t); w.reject(voiceErr('load', m.error)); });
-    void i;
-    if (VOICE.session) voiceSessionFail(voiceErr('load', m.error));
+    if (VOICE.session && VOICE.session.engine === 'offline') voiceSessionFail(voiceErr('load', m.error));
     return;
   }
   if (VOICE.testRec && m.id === VOICE.testRec.id && (m.ev === 'partial' || m.ev === 'result' || m.ev === 'final')) VOICE.testRec.msgs.push(m);
@@ -249,9 +385,9 @@ function voiceTerminate() {
   if (VOICE.idle) { clearTimeout(VOICE.idle); VOICE.idle = null; }
   if (VOICE.worker) { try { VOICE.worker.postMessage({ cmd: 'terminate' }); } catch (e) { /* ignore */ } try { VOICE.worker.terminate(); } catch (e) { /* ignore */ } }
   VOICE.worker = null; VOICE.ready = false; VOICE.loading = null; VOICE.loadPct = 0;
+  VOICE.vocabMap = {}; VOICE.vocabCan = null;
   VOICE.waiters.splice(0, VOICE.waiters.length).forEach((w) => { clearTimeout(w.t); w.reject(voiceErr('load', 'terminated')); });
 }
-// Build the model inside the worker: parts come out of the cache one at a time, so the phone never holds a second copy
 function voiceLoad() {
   if (VOICE.ready) return Promise.resolve(true);
   if (VOICE.loading) return VOICE.loading;
@@ -297,6 +433,7 @@ function voiceLoad() {
     w.postMessage({ cmd: 'model' });
     const model = await voiceWait('model', null, 180000);
     VOICE.heap = model.heap; VOICE.loadMs = Date.now() - t0; VOICE.ready = true; VOICE.loadPct = 100;
+    VOICE.vocabMap = {}; VOICE.vocabCan = null;
     try { localStorage.removeItem(VOICE_FLAG); localStorage.removeItem('daftar-voice-crashes'); } catch (e) { /* ignore */ }
     VOICE.crashed = false;
     voiceLog('model ready in', VOICE.loadMs, 'ms; heap', VOICE.heap);
@@ -309,15 +446,12 @@ function voiceLoad() {
   });
   return VOICE.loading;
 }
-// Keep the model while the chat is open, drop it a little after (it holds about 250 MB)
 function voiceRelease(delay) {
   if (!VOICE.worker || VOICE.idle) return;
   VOICE.idle = setTimeout(() => { if (!VOICE.session) voiceTerminate(); }, delay == null ? 45000 : delay);
 }
 function voiceKeep() { if (VOICE.idle) { clearTimeout(VOICE.idle); VOICE.idle = null; } }
-// The model holds about 250 MB: on an iPhone it goes a minute after the last sentence (and at once when the app is left), elsewhere after three
 const voiceIdleMs = () => (voiceEnv().ios ? 60000 : 180000);
-// A previous load that never finished means the phone ran out of memory and closed the page
 function voiceCrashCheck() {
   try {
     if (localStorage.getItem(VOICE_FLAG)) {
@@ -327,25 +461,66 @@ function voiceCrashCheck() {
   } catch (e) { /* ignore */ }
 }
 
-/* ============================== what to listen for: the moment of the conversation decides ============================== */
+// Check which custom/context words actually exist in the loaded Vosk graph before building an FST grammar
+async function voiceFilterGrammar(words) {
+  if (!Array.isArray(words) || !words.length) return null;
+  if (!VOICE.worker || !VOICE.ready) return words;
+  if (VOICE.vocabCan === false) return words;
+
+  const missing = [];
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (!w || w === '[unk]') continue;
+    if (VOICE.vocabMap[w] === undefined && missing.indexOf(w) === -1) missing.push(w);
+  }
+  if (missing.length) {
+    try {
+      const id = 'has-' + (++VOICE.seq);
+      VOICE.worker.postMessage({ cmd: 'has', id, words: missing });
+      const res = await voiceWait('has', (m) => m.id === id, 5000);
+      VOICE.vocabCan = !!res.can;
+      if (res.can) {
+        const knownSet = {};
+        (res.known || []).forEach((w) => { knownSet[w] = true; });
+        missing.forEach((w) => { VOICE.vocabMap[w] = !!knownSet[w]; });
+      }
+    } catch (e) {
+      return words;
+    }
+  }
+  if (VOICE.vocabCan === false) return words;
+  const out = [];
+  const seen = {};
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (!w || seen[w]) continue;
+    if (w === '[unk]' || VOICE.vocabMap[w]) { seen[w] = 1; out.push(w); }
+  }
+  if (out.indexOf('[unk]') < 0) out.push('[unk]');
+  return out.length >= 3 ? out : null;
+}
+
+/* ============================== what to listen for: dual-recognizer + N-best ============================== */
 const VOICE_YESNO = ['بله', 'بلی', 'آره', 'اره', 'نه', 'نخیر', 'خیر', 'باشه', 'درسته', 'لغو', 'انصراف', 'ثبت', 'کن', 'تایید', 'اوکی', 'حتما', '[unk]'];
 const VOICE_TYPE = ['دریافت', 'پرداخت', 'فروش', 'سود', 'واریز', 'برداشت', 'گرفتم', 'دادم', 'خریدم', 'فروختم', 'کردم', 'لغو', 'نه', '[unk]'];
 const VOICE_PAID = ['نقد', 'نقدی', 'نسیه', 'اعتباری', 'قسطی', 'چکی', 'بله', 'نه', 'لغو', '[unk]'];
 const VOICE_DATEW = ['امروز', 'دیروز', 'پریروز', 'فردا', 'روز', 'پیش', 'قبل', 'هفته', 'ماه', 'اول', 'آخر', 'شنبه', 'یکشنبه', 'دوشنبه', 'سه‌شنبه', 'چهارشنبه', 'پنجشنبه', 'جمعه', 'لغو', '[unk]'];
-// {kind, expect, hint, recs}: what the recogniser should listen for right now. recs[0].grammar = the only words it may say;
-// the open recogniser (grammar null) always listens too, to catch what the grammar cannot: names, extra words, doubts about junk.
+
 function voiceContext() {
   const S = state.smart, f = S.flow, ask = S.ask;
   const step = f && f.step;
-  const ctx = assistCtx();
+  const ctx = typeof assistCtx === 'function' ? assistCtx() : { parties: [], others: [], cards: [] };
   const numbers = () => nluVocab('amount', ctx).concat(['[unk]']);
-  const both = (kind, expect, hint, grammar) => ({ kind, expect, hint, recs: [{ grammar }, { grammar: null }] });
+  const both = (kind, expect, hint, grammar, gAlts) => ({
+    kind, expect, hint,
+    recs: [{ grammar, alts: gAlts || 4 }, { grammar: null, alts: 5 }]
+  });
   if (ask && ask.kind === 'delete') return both('yesno', 'yesno', 'بگویید «بله» یا «نه»…', VOICE_YESNO);
   switch (step) {
     case 'amount': case 'cost': case 'field:amount': case 'field:cost': case 'amountpick':
       return both('amount', 'amount', 'مبلغ را بگویید…', numbers());
     case 'party': case 'field:party':
-      return both('party', 'party', 'نام طرف حساب را بگویید…', nluVocab('party', Object.assign({}, ctx, { parties: ctx.parties.concat(ctx.others) })).concat(['[unk]']));
+      return both('party', 'party', 'نام طرف حساب را بگویید…', nluVocab('party', Object.assign({}, ctx, { parties: (ctx.parties || []).concat(ctx.others || []) })).concat(['[unk]']));
     case 'partypick': {
       const d = curDraft();
       const w = []; ((d && d.partyAmbiguous) || []).forEach((p) => nluNorm(p.name).split(/\s+/).forEach((x) => { if (w.indexOf(x) < 0) w.push(x); }));
@@ -354,33 +529,134 @@ function voiceContext() {
     case 'paid': return both('paid', 'paid', 'نقد یا نسیه؟', VOICE_PAID);
     case 'type': return both('type', 'type', 'دریافت بود یا پرداخت؟', VOICE_TYPE);
     case 'partyother': return both('yesno', 'yesno', 'بگویید «بله» یا «نه»…', VOICE_YESNO);
-    case 'field:date': return both('date', 'date', 'تاریخ را بگویید…', nluVocab('amount', ctx).concat(VOICE_DATEW, JMONTHS));
-    case 'confirm': return { kind: 'free', expect: null, hint: 'بگویید «ثبت کن» یا چیزی را که باید عوض شود…', recs: [{ grammar: null }] };
-    default: return { kind: 'free', expect: null, hint: 'بگویید چه اتفاقی افتاد…', recs: [{ grammar: null }] };
+    case 'field:date': return both('date', 'date', 'تاریخ را بگویید…', nluVocab('amount', ctx).concat(VOICE_DATEW, typeof JMONTHS !== 'undefined' ? JMONTHS : []));
+    case 'confirm': return both('free', null, 'بگویید «ثبت کن» یا چیزی را که باید عوض شود…', nluVocab('free', ctx), 3);
+    default: return both('free', null, 'بگویید چه اتفاقی افتاد…', nluVocab('free', ctx), 3);
   }
 }
-// The words the recogniser gave, without its «unknown» marks
+
 function voiceClean(t) {
   return String(t || '').replace(/\[unk\]/g, ' ').replace(/\s+/g, ' ').trim();
 }
-// A restricted recogniser must say something from its list, so noise comes out as plausible words. Its answer is trusted only when
-// every word was in the list and the engine was sure; otherwise what the open recogniser heard is used — and only if it fits the question.
+
+// Parse Vosk Result/FinalResult whether SetMaxAlternatives produced {alternatives:[...]} or classic {text, result:[...]}
+function voiceResultAlts(res) {
+  if (!res) return [];
+  const wordAvg = (words) => {
+    if (!Array.isArray(words) || !words.length) return null;
+    let sum = 0;
+    for (let i = 0; i < words.length; i++) sum += (words[i] && words[i].conf != null ? words[i].conf : 1);
+    return sum / words.length;
+  };
+  if (Array.isArray(res.alternatives) && res.alternatives.length) {
+    const out = [];
+    for (let i = 0; i < res.alternatives.length; i++) {
+      const a = res.alternatives[i] || {};
+      const raw = String(a.text || '');
+      const text = voiceClean(raw);
+      if (!text) continue;
+      out.push({
+        raw,
+        text,
+        unk: raw.indexOf('[unk]') > -1,
+        conf: wordAvg(a.result),
+        rank: i
+      });
+    }
+    return out;
+  }
+  const raw = String(res.text || '');
+  const text = voiceClean(raw);
+  if (!text) return [];
+  return [{ raw, text, unk: raw.indexOf('[unk]') > -1, conf: wordAvg(res.result), rank: 0 }];
+}
+
+// Combine per-segment alternatives into distinct sentence hypotheses for semantic+acoustic ranking
+function voiceBuildHypotheses(segments) {
+  if (!segments || !segments.length) return [];
+  let hyps = [{ text: '', raw: '', confSum: 0, confN: 0, unk: false, rankSum: 0 }];
+  for (let s = 0; s < segments.length; s++) {
+    const alts = (segments[s] || []).slice(0, s === 0 && segments.length === 1 ? 5 : 2);
+    if (!alts.length) continue;
+    const next = [];
+    for (let h = 0; h < hyps.length; h++) {
+      for (let a = 0; a < alts.length; a++) {
+        const cur = hyps[h], alt = alts[a];
+        next.push({
+          text: (cur.text ? cur.text + ' ' : '') + alt.text,
+          raw: (cur.raw ? cur.raw + ' ' : '') + alt.raw,
+          confSum: cur.confSum + (alt.conf == null ? 0 : alt.conf),
+          confN: cur.confN + (alt.conf == null ? 0 : 1),
+          unk: cur.unk || alt.unk,
+          rankSum: cur.rankSum + alt.rank
+        });
+      }
+    }
+    hyps = next.slice(0, 8);
+  }
+  const seen = {};
+  return hyps.filter((h) => {
+    const t = h.text.trim();
+    if (!t || seen[t]) return false;
+    seen[t] = 1;
+    return true;
+  }).map((h) => ({
+    text: h.text.trim(),
+    raw: h.raw.trim(),
+    unk: h.unk,
+    conf: h.confN ? h.confSum / h.confN : null,
+    rank: h.rankSum
+  }));
+}
+
 function voicePickText(sess) {
-  const info = sess.ctxInfo;
+  const info = sess.ctxInfo || { kind: 'free', expect: null, recs: [{ grammar: null }] };
   const cfg = voiceMicConfig();
-  const outs = sess.recs.map((r) => {
-    const raw = r.texts.join(' ');
-    return { raw, text: voiceClean(raw), unk: raw.indexOf('[unk]') > -1, conf: r.confs.length ? r.confs.reduce((a, b) => a + b, 0) / r.confs.length : null };
+  let ctx = {};
+  try { ctx = typeof assistCtx === 'function' ? assistCtx() : {}; } catch (e) { ctx = {}; }
+
+  const recBest = sess.recs.map((r) => {
+    const hyps = (r.segments && r.segments.length) ? voiceBuildHypotheses(r.segments) : [];
+    if (!hyps.length && r.texts && r.texts.length) {
+      const raw = r.texts.join(' ');
+      const clean = voiceClean(raw);
+      if (clean) hyps.push({ raw, text: clean, unk: raw.indexOf('[unk]') > -1, conf: r.confs.length ? r.confs.reduce((a, b) => a + b, 0) / r.confs.length : null, rank: 0 });
+    }
+    if (!hyps.length) return { raw: '', text: '', unk: false, conf: null, nlu: { text: '', score: -10, valid: false, exactParty: false }, hyps: [] };
+
+    let chosen = null;
+    for (let i = 0; i < hyps.length; i++) {
+      const h = hyps[i];
+      const sc = typeof nluVoiceScore === 'function' ? nluVoiceScore(h.text, info, ctx) : { text: h.text, score: 0, valid: false, exactParty: false };
+      const total = sc.score + (h.conf == null ? 0.45 : h.conf * 0.8) - h.rank * 0.08 - (h.unk ? 0.35 : 0);
+      if (!chosen || total > chosen.total) {
+        chosen = Object.assign({}, h, { nlu: sc, total });
+      }
+    }
+    return Object.assign({}, chosen, { hyps });
   });
-  if (!outs.length) return { text: '', conf: null };
-  if (!info.recs[0].grammar) return { text: outs[0].text, conf: outs[0].conf };   // an open sentence: the engine's own doubt is shown, not acted on
-  const g = outs[0], free = outs[1] || { text: '', conf: null, unk: false };
-  let ctx = null;
-  try { ctx = assistCtx(); } catch (e) { ctx = {}; }
-  const parses = (t) => { try { return t && info.expect ? nluAnswer(t, info.expect, ctx) : null; } catch (e) { return null; } };
+
+  if (!recBest.length) return { text: '', conf: null, heard: false };
+  const repair = (t) => (typeof nluRepairVoice === 'function' ? nluRepairVoice(t, ctx) : voiceClean(t));
+  const parses = (t) => { try { return t && info.expect && typeof nluAnswer === 'function' ? nluAnswer(repair(t), info.expect, ctx) : null; } catch (e) { return null; } };
+
+  const g = recBest[0];
+  const free = recBest[1] || { text: '', raw: '', conf: null, unk: false, nlu: { text: '', score: -10, valid: false }, hyps: [] };
+  const heard = !!(g.text || free.text);
+  const done = (t, conf) => ({ text: repair(t), conf: conf == null ? null : conf, heard });
+
+  // Free-form or fallback single open recognizer: compare grammar-biased & open N-best candidates semantically
+  if (info.kind === 'free' || !info.recs[0] || !info.recs[0].grammar) {
+    if (!free.text) return done(g.nlu.text || g.text, g.conf);
+    if (!g.text) return done(free.nlu.text || free.text, free.conf);
+    // If open recognizer found an exact known party or higher semantic validity, prefer open; if grammar avoided phonetic drift without [unk], compare scores
+    if (free.nlu.exactParty && !g.nlu.exactParty) return done(free.nlu.text, free.conf);
+    if (g.unk && !free.unk && free.nlu.score >= g.nlu.score - 0.3) return done(free.nlu.text, free.conf);
+    const winner = free.total >= g.total ? free : g;
+    return done(winner.nlu.text || winner.text, winner.conf);
+  }
+
   const gc = g.conf == null ? 0.6 : g.conf;
-  // Do the two recognisers hear the same kind of thing? If most of what the open one heard is outside the list, the person did not say
-  // anything from the list, and whatever the restricted one produced is noise turned into plausible words.
   const vocab = {};
   (info.recs[0].grammar || []).forEach((w) => { if (w !== '[unk]') vocab[nluFold(w)] = 1; });
   const fw = free.text ? free.text.split(/\s+/) : [];
@@ -388,26 +664,28 @@ function voicePickText(sess) {
   const disagree = fw.length >= 2 && inList / fw.length < cfg.disagreeRatio;
   const need = free.text ? (info.kind === 'yesno' ? cfg.needYesFree : cfg.needGrammarFree) : (info.kind === 'yesno' ? cfg.needYesSolo : cfg.needGrammarSolo);
   const gClean = !!g.text && !g.unk && gc >= need && !disagree;
-  const done = (t) => ({ text: t, conf: null, heard: !!(g.text || free.text) });
+
   if (info.kind === 'party') {
-    const pf = parses(free.text);
-    if (pf && pf.party && !pf.party.weak) return done(free.text);                       // the open hearing is a name we know
-    if (gClean && gc >= 0.6) {
-      if (free.text && (free.conf || 0) >= 0.85 && nluSim(nluFold(free.text), nluFold(g.text)) < 0.6) return done(free.text);   // confidently something else: a new name
-      return done(g.text);
+    const pf = parses(free.nlu.text || free.text);
+    if (pf && pf.party && !pf.party.weak) return done(free.nlu.text || free.text, free.conf);
+    if (gClean && gc >= 0.58) {
+      if (free.text && (free.conf || 0) >= 0.85 && nluSim(nluFold(free.text), nluFold(g.text)) < 0.6) return done(free.nlu.text || free.text, free.conf);
+      return done(g.nlu.text || g.text, g.conf);
     }
-    return done(free.text);
+    return done(free.nlu.text || free.text || g.nlu.text || g.text, free.conf);
   }
   if (info.kind === 'yesno' && gClean && free.text) {
     const a = parses(g.text), b = parses(free.text);
-    if (a && b && a.yes !== undefined && b.yes !== undefined && a.yes !== b.yes) return done('');   // the two hearings disagree: better ask again than delete by mistake
+    if (a && b && a.yes !== undefined && b.yes !== undefined && a.yes !== b.yes) return { text: '', conf: null, heard };
   }
-  if (gClean) return done(g.text);
-  if (info.kind === 'pick') return done(free.text);
-  return parses(free.text) ? done(free.text) : done('');
+  if (gClean) return done(g.nlu.text || g.text, g.conf);
+  if (info.kind === 'pick') return done(free.nlu.text || free.text || g.nlu.text || g.text, free.conf);
+  if (free.text && parses(free.nlu.text || free.text)) return done(free.nlu.text || free.text, free.conf);
+  if (g.text && !g.unk && parses(g.nlu.text || g.text)) return done(g.nlu.text || g.text, g.conf);
+  return { text: '', conf: null, heard };
 }
 
-/* ============================== listening: the offline engine ============================== */
+/* ============================== listening: unified 16 kHz PCM capture (Cloud AI + Offline Vosk) ============================== */
 const voiceV = () => state.smart.voice;
 function voiceSet(patch) { Object.assign(voiceV(), patch); voicePaint(); }
 function voiceRelCapture(sess) {
@@ -420,6 +698,7 @@ function voiceRelCapture(sess) {
 }
 function voiceFreeRecs(sess) {
   (sess.recs || []).forEach((r) => { try { if (VOICE.worker) VOICE.worker.postMessage({ cmd: 'free', id: r.id }); } catch (e) { /* ignore */ } });
+  sess.recs = [];
 }
 let _flashT = null;
 function voiceFlash(msg) {
@@ -458,37 +737,63 @@ function voiceOfferPackChips() {
 function voiceOfferPack() {
   const env = voiceEnv();
   const sz = VOICE.hasLocal === false ? mb(VOICE_MIRROR.size) : '۶۲';
-  say((env.ios ? 'روی آیفون، Safari گفتار فارسی را نمی‌فهمد؛ برای همین یک بستهٔ صوتی فارسی لازم است. ' : 'برای شناسایی آفلاین فارسی یک بستهٔ صوتی لازم است. ') + `حدود ${sz} مگابایت است، یک بار دانلود می‌شود و بعد بدون اینترنت و فقط روی همین گوشی کار می‌کند. بهتر است با وای‌فای دانلود کنید.`);
+  say((env.ios ? 'برای تشخیص گفتار آفلاین روی آیفون یک بستهٔ صوتی فارسی لازم است. ' : 'برای شناسایی آفلاین فارسی یک بستهٔ صوتی لازم است. ') + `حدود ${sz} مگابایت است، یک بار دانلود می‌شود و بعد بدون اینترنت روی همین گوشی کار می‌کند.`);
   voiceOfferPackChips();
   voiceV().state = 'idle';
   voicePaint(true);
   if (typeof render === 'function') render();
 }
+
 let _voiceStarting = false;
-function voiceStartOffline() {
+function voiceStartCaptureSession(mode) {
   if (_voiceStarting) return Promise.resolve();
   _voiceStarting = true;
-  return voiceStartOfflineNow().then(() => { _voiceStarting = false; }, (e) => { _voiceStarting = false; console.error(e); });
+  return voiceStartCaptureNow(mode).then(() => { _voiceStarting = false; }, (e) => { _voiceStarting = false; console.error(e); });
 }
-async function voiceStartOfflineNow() {
-  const S = state.smart, v = voiceV();
+
+async function voiceStartCaptureNow(mode) {
   const env = voiceEnv();
   voiceKeep();
   if (!env.secure || !env.media) { voiceExplain(voiceErr('insecure')); render(); return; }
-  if (!env.wasm) { voiceExplain(voiceErr('nowasm')); render(); return; }
-  // Whatever needs the tap comes first, before anything asynchronous: the audio context has to be born inside the tap, or iOS keeps it silent
+  if (mode === 'offline' && !env.wasm) { voiceExplain(voiceErr('nowasm')); render(); return; }
+
+  // AudioContext MUST be created synchronously inside the tap gesture on iOS Safari
   let ac = null;
   try { ac = new (window.AudioContext || window.webkitAudioContext)(); if (ac.resume) ac.resume().catch(() => {}); } catch (e) { ac = null; }
   const dropAc = () => { try { if (ac && ac.state !== 'closed') ac.close(); } catch (e) { /* ignore */ } };
   if (!ac) { voiceExplain(voiceErr('noaudio')); render(); return; }
-  if (!VOICE.pack.known) await voicePackCheck();
-  if (!VOICE.pack.installed) { dropAc(); if (VOICE.hasLocal === null) await voiceProbeLocal(); voiceOfferPack(); return; }
-  if (VOICE.crashed) { dropAc(); VOICE.crashed = false; voiceExplain(voiceErr('crashed')); render(); return; }
-  const sess = { id: ++VOICE.seq, engine: 'offline', t0: Date.now(), ac, stream: null, proc: null, src: null, mute: null, pending: [], recs: [], ready: false, speech: false, voiceRun: 0, silentMs: 0, floor: 0, chunks: 0, ended: false, stopping: false, done: false, ctxInfo: voiceContext(), readyAt: 0 };
+
+  if (mode === 'offline') {
+    if (!VOICE.pack.known) await voicePackCheck();
+    if (!VOICE.pack.installed) { dropAc(); if (VOICE.hasLocal === null) await voiceProbeLocal(); voiceOfferPack(); return; }
+    if (VOICE.crashed) { dropAc(); VOICE.crashed = false; voiceExplain(voiceErr('crashed')); render(); return; }
+  }
+
+  const sess = {
+    id: ++VOICE.seq,
+    engine: mode, // 'cloud' or 'offline'
+    stopMode: voiceMicStopMode(),
+    t0: Date.now(),
+    ac,
+    srcRate: Math.round(ac.sampleRate || 48000),
+    stream: null, proc: null, src: null, mute: null,
+    pending: [],
+    pcm16k: [], pcmSamples: 0,
+    preRoll: [], preRollSamples: 0,
+    recs: [],
+    ready: mode === 'cloud',
+    speech: false, speechAt: 0, firstSpeechIdx: -1,
+    voiceRun: 0, silentMs: 0, floor: 0, chunks: 0,
+    ended: false, stopping: false, done: false,
+    ctxInfo: voiceContext(), readyAt: 0
+  };
   VOICE.session = sess;
   VOICE.used = true;
   try { localStorage.setItem('daftar-voice-used', '1'); } catch (e) { /* ignore */ }
-  voiceSet({ state: VOICE.ready ? 'listening' : 'preparing', partial: '', level: 0, error: '', engine: 'offline', hint: sess.ctxInfo.hint });
+
+  const initState = (mode === 'offline' && !VOICE.ready) ? 'preparing' : 'listening';
+  voiceSet({ state: initState, partial: '', level: 0, error: '', engine: mode, hint: sess.ctxInfo.hint });
+
   try {
     sess.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
   } catch (e) {
@@ -498,6 +803,8 @@ async function voiceStartOfflineNow() {
   if (VOICE.session !== sess || sess.ended) { voiceRelCapture(sess); return; }
   if (!(await voiceStartAudio(sess.ac))) { if (VOICE.session === sess && !sess.ended) voiceSessionFail(voiceErr('noaudio')); return; }
   if (VOICE.session !== sess || sess.ended) { voiceRelCapture(sess); return; }
+  sess.srcRate = Math.round(sess.ac.sampleRate || sess.srcRate || 48000);
+
   try {
     sess.src = sess.ac.createMediaStreamSource(sess.stream);
     sess.proc = sess.ac.createScriptProcessor(4096, 1, 1);
@@ -506,72 +813,236 @@ async function voiceStartOfflineNow() {
     sess.proc.onaudioprocess = (e) => voiceChunk(sess, e.inputBuffer.getChannelData(0));
     sess.ac.onstatechange = () => { if (sess.ac && sess.ac.state === 'interrupted' && !sess.stopping) voiceStopListening(sess, 'interrupted'); };
   } catch (e) { voiceSessionFail(voiceErr('noaudio', e && e.message)); return; }
-  // connected, but no sound ever arrives (audio session taken, phone call…): say so instead of waiting
+
   setTimeout(() => { if (VOICE.session === sess && !sess.ended && !sess.stopping && sess.chunks === 0) voiceSessionFail(voiceErr('noaudio')); }, 3000);
-  // the model loads while the person already talks: what they say is kept and decoded as soon as it is ready
-  voiceLoad().then(() => voiceOpenRecs(sess)).catch((e) => { if (VOICE.session === sess) voiceSessionFail(e && e.code ? e : voiceErr('load', e && e.message)); });
-  void S; void v;
+
+  if (mode === 'offline') {
+    voiceLoad().then(() => voiceOpenRecs(sess)).catch((e) => { if (VOICE.session === sess) voiceSessionFail(e && e.code ? e : voiceErr('load', e && e.message)); });
+  }
 }
+
 async function voiceOpenRecs(sess) {
   if (VOICE.session !== sess || sess.ended) return;
-  const rate = Math.round(sess.ac ? sess.ac.sampleRate : 16000);
-  sess.recs = sess.ctxInfo.recs.map((r, i) => ({ id: 's' + sess.id + '-' + i, grammar: r.grammar, texts: [], confs: [], partial: '', finalDone: false }));
+  // Filter grammar words through Vosk lexicon first so unknown words do not break FST recognition
+  const defs = [];
+  for (let i = 0; i < sess.ctxInfo.recs.length; i++) {
+    const r = sess.ctxInfo.recs[i];
+    let g = r.grammar;
+    if (g) g = await voiceFilterGrammar(g);
+    if (VOICE.session !== sess || sess.ended) return;
+    if (g || !r.grammar) defs.push({ id: 's' + sess.id + '-' + defs.length, grammar: g, alts: r.alts || 4, texts: [], confs: [], segments: [], partial: '', finalDone: false });
+  }
+  if (!defs.length) defs.push({ id: 's' + sess.id + '-0', grammar: null, alts: 5, texts: [], confs: [], segments: [], partial: '', finalDone: false });
+  sess.recs = defs;
+
   for (let i = 0; i < sess.recs.length; i++) {
     const r = sess.recs[i];
-    VOICE.worker.postMessage({ cmd: 'rec', id: r.id, rate, grammar: r.grammar ? JSON.stringify(r.grammar) : undefined, words: true });
+    VOICE.worker.postMessage({
+      cmd: 'rec',
+      id: r.id,
+      rate: 16000,
+      grammar: r.grammar ? JSON.stringify(r.grammar) : undefined,
+      alts: r.alts || 4,
+      words: true
+    });
     await voiceWait('rec', (m) => m.id === r.id, 30000);
     if (VOICE.session !== sess || sess.ended) return;
   }
   sess.ready = true; sess.readyAt = Date.now();
-  sess.pending.forEach((c) => voiceFeed(sess, c));
+  // Feed all 16 kHz chunks captured during model loading (no start-of-sentence clipping)
+  for (let i = 0; i < sess.pending.length; i++) voiceFeed(sess, sess.pending[i]);
   sess.pending = [];
   if (!sess.stopping) voiceSet({ state: 'listening' });
   else voiceStopListening(sess, sess.reason || 'stop', true);
 }
-function voiceFeed(sess, chunk) {
-  if (!VOICE.worker) return;
-  sess.recs.forEach((r) => { const c = chunk.slice(); VOICE.worker.postMessage({ cmd: 'audio', id: r.id, data: c.buffer }, [c.buffer]); });
+
+function voiceFeed(sess, chunk16k) {
+  if (!VOICE.worker || !chunk16k || !chunk16k.length) return;
+  sess.recs.forEach((r) => { const c = chunk16k.slice(); VOICE.worker.postMessage({ cmd: 'audio', id: r.id, data: c.buffer }, [c.buffer]); });
 }
+
 let _voiceLvlAt = 0;
 function voiceChunk(sess, input) {
   if (sess.ended || sess.stopping) return;
   const cfg = voiceMicConfig();
-  const chunk = new Float32Array(input.length);
-  chunk.set(input);
+  const chunk16k = voiceDownsample16k(input, sess.srcRate);
   let sum = 0;
-  for (let i = 0; i < chunk.length; i++) sum += chunk[i] * chunk[i];
-  const rms = Math.sqrt(sum / chunk.length);
+  for (let i = 0; i < chunk16k.length; i++) sum += chunk16k[i] * chunk16k[i];
+  const rms = chunk16k.length ? Math.sqrt(sum / chunk16k.length) : 0;
   const now = Date.now();
-  const dur = chunk.length / (sess.ac ? sess.ac.sampleRate : 16000);
+  const dur = chunk16k.length / 16000;
   sess.chunks++;
-  if (sess.chunks <= 4) sess.floor = sess.floor ? Math.min(sess.floor, rms) : rms;   // the first third of a second is the room itself
+
+  if (sess.chunks <= 4) sess.floor = sess.floor ? Math.min(sess.floor, rms) : rms;
   const loud = rms > Math.max(cfg.minRms, sess.floor * cfg.floorMult);
-  if (loud) { sess.voiceRun++; if (sess.voiceRun >= cfg.runFrames && !sess.speech) { sess.speech = true; sess.speechAt = now; } sess.silentMs = 0; } else { sess.voiceRun = 0; if (sess.speech) sess.silentMs += dur * 1000; }
-  if (sess.ready) voiceFeed(sess, chunk); else sess.pending.push(chunk);
+  if (loud) {
+    sess.voiceRun++;
+    if (sess.voiceRun >= cfg.runFrames && !sess.speech) {
+      sess.speech = true;
+      sess.speechAt = now;
+      if (sess.firstSpeechIdx < 0) sess.firstSpeechIdx = Math.max(0, sess.pcm16k.length - 4);
+    }
+    sess.silentMs = 0;
+  } else {
+    sess.voiceRun = 0;
+    if (sess.speech) sess.silentMs += dur * 1000;
+  }
+
+  // Always retain full 16 kHz session PCM (cap ~45s) so cloud or fallback offline always has the full utterance + pre-roll
+  if (sess.pcmSamples < 16000 * 45) {
+    sess.pcm16k.push(chunk16k);
+    sess.pcmSamples += chunk16k.length;
+  }
+
+  if (sess.engine === 'offline') {
+    if (sess.ready) voiceFeed(sess, chunk16k);
+    else sess.pending.push(chunk16k);
+  }
+
   const v = voiceV();
   v.level = Math.min(1, rms * cfg.levelGain);
   if (now - _voiceLvlAt > 70) { _voiceLvlAt = now; voicePaintLevel(); }
-  if (sess.speech && sess.silentMs > (sess.endpointSeen ? cfg.endpointMs : cfg.silentMs)) voiceStopListening(sess, 'silence');
-  else if (!sess.speech && now - sess.t0 > 9000) voiceSessionFail(voiceErr('nospeech'));            // nothing but room noise for nine seconds
-  else if ((sess.speech && now - sess.speechAt > 25000) || now - sess.t0 > 40000) voiceStopListening(sess, 'max');   // one sentence, not a lecture
+
+  const stopMode = sess.stopMode || 'auto';
+  if (stopMode === 'auto') {
+    if (sess.speech && sess.silentMs > (sess.endpointSeen ? cfg.endpointMs : cfg.silentMs)) {
+      voiceStopListening(sess, 'silence');
+    } else if (!sess.speech && now - sess.t0 > 9000) {
+      voiceSessionFail(voiceErr('nospeech'));
+    } else if ((sess.speech && now - sess.speechAt > 25000) || now - sess.t0 > 40000) {
+      voiceStopListening(sess, 'max');
+    }
+  } else {
+    // Manual or Hold-to-Talk: safety ceiling only (~45s)
+    if (now - sess.t0 > 45000) voiceStopListening(sess, 'max');
+  }
 }
-// the mic button was tapped again, silence followed speech, or the model said the sentence is over
+
 function voiceStopListening(sess, reason, again) {
   if (sess.stopping && !again) return;
   sess.stopping = true; sess.reason = reason;
   voiceSet({ state: 'processing', level: 0 });
   voiceRelCapture(sess);
-  if (!sess.ready) { if (reason === 'silence' || reason === 'stop' || reason === 'max') { /* model still loading: decode what was buffered once it is */ } return; }
-  sess.pending.forEach((c) => voiceFeed(sess, c));
+
+  if (sess.engine === 'cloud') {
+    voiceTranscribeCloud(sess);
+    return;
+  }
+
+  if (!sess.ready) return;
+  for (let i = 0; i < sess.pending.length; i++) voiceFeed(sess, sess.pending[i]);
   sess.pending = [];
+  // Append 400 ms of trailing silence so Kaldi finalizes end consonants/suffixes cleanly
+  voiceFeed(sess, voiceSilence16k(400));
   sess.recs.forEach((r) => VOICE.worker.postMessage({ cmd: 'final', id: r.id }));
   clearTimeout(sess.finalTimer);
-  sess.finalTimer = setTimeout(() => voiceSessionDone(sess), 4000);
+  sess.finalTimer = setTimeout(() => voiceSessionDone(sess), 4500);
 }
-function voiceResultText(res) {
-  const words = res && res.result && res.result.length ? res.result : null;
-  return { text: (res && res.text) || '', conf: words ? words.reduce((a, w) => a + (w.conf == null ? 1 : w.conf), 0) / words.length : null };
+
+async function voiceTranscribeCloud(sess) {
+  if (sess.done || sess.ended) return;
+  if (!sess.pcm16k.length) {
+    voiceSessionFail(voiceErr('nospeech'));
+    return;
+  }
+  const startIdx = sess.firstSpeechIdx > 0 ? sess.firstSpeechIdx : 0;
+  const trimmed = sess.pcm16k.slice(startIdx);
+  trimmed.push(voiceSilence16k(250));
+  const wav = voiceEncodeWav(trimmed, 16000);
+  const audioBase64 = voiceArrayBufToBase64(wav);
+
+  let ctx = {};
+  try { ctx = typeof assistCtx === 'function' ? assistCtx() : {}; } catch (e) { ctx = {}; }
+  const hints = {
+    expect: (sess.ctxInfo && sess.ctxInfo.expect) || (sess.ctxInfo && sess.ctxInfo.kind) || '',
+    parties: (ctx.parties || []).filter((p) => p && !p.internal && p.name).slice(0, 45).map((p) => p.name),
+    cards: (ctx.cards || []).filter((c) => c && c.bank).slice(0, 15).map((c) => c.bank)
+  };
+
+  try {
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    const timeout = ctrl ? setTimeout(() => ctrl.abort(), 16000) : null;
+    const res = await fetch('/api/voice/transcribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ audioBase64, mimeType: 'audio/wav', hints }),
+      signal: ctrl ? ctrl.signal : undefined
+    });
+    if (timeout) clearTimeout(timeout);
+    if (sess.ended || sess.done) return;
+
+    const payload = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      if (res.status === 503 && payload && payload.error === 'MISSING_API_KEY') {
+        VOICE.cloud.checked = true;
+        VOICE.cloud.available = false;
+      }
+      throw voiceErr(res.status === 503 ? 'nocloud' : 'net', (payload && payload.message) || ('HTTP ' + res.status));
+    }
+
+    const rawText = String(payload && payload.text ? payload.text : '').trim();
+    const repaired = typeof nluRepairVoice === 'function' ? nluRepairVoice(rawText, ctx) : voiceClean(rawText);
+
+    sess.done = true; sess.ended = true;
+    if (VOICE.session === sess) VOICE.session = null;
+    const v = voiceV();
+    v.state = 'idle'; v.partial = ''; v.level = 0;
+    voicePaint(true);
+    if (!repaired) {
+      voiceFlash(VOICE_MSG.nospeech);
+      if (typeof render === 'function') render();
+      return;
+    }
+    voiceDeliver(repaired, 0.96);
+  } catch (err) {
+    if (sess.ended || sess.done) return;
+    // Automatic zero-re-speak fallback to Offline Vosk on the already captured 16 kHz PCM buffer!
+    const pref = voicePref();
+    if (!VOICE.pack.known) await voicePackCheck();
+    if (pref === 'auto' && VOICE.pack.installed && voiceEnv().wasm && voiceEnv().worker && !VOICE.crashed) {
+      voiceLog('cloud fallback to offline on captured buffer:', err && err.message);
+      await voiceDecodeCapturedOffline(sess);
+      return;
+    }
+    voiceSessionFail(err && err.code ? err : voiceErr('net', err && err.message));
+  }
 }
+
+async function voiceDecodeCapturedOffline(sess) {
+  if (sess.done || sess.ended) return;
+  sess.engine = 'offline';
+  sess.ready = false;
+  voiceSet({ state: VOICE.ready ? 'processing' : 'preparing', engine: 'offline', partial: 'جایگزینی خودکار آفلاین…', level: 0 });
+  try {
+    await voiceLoad();
+    if (sess.ended || sess.done) return;
+    const defs = [];
+    for (let i = 0; i < sess.ctxInfo.recs.length; i++) {
+      const r = sess.ctxInfo.recs[i];
+      let g = r.grammar;
+      if (g) g = await voiceFilterGrammar(g);
+      if (sess.ended || sess.done) return;
+      if (g || !r.grammar) defs.push({ id: 's' + sess.id + '-fb-' + defs.length, grammar: g, alts: r.alts || 4, texts: [], confs: [], segments: [], partial: '', finalDone: false });
+    }
+    if (!defs.length) defs.push({ id: 's' + sess.id + '-fb-0', grammar: null, alts: 5, texts: [], confs: [], segments: [], partial: '', finalDone: false });
+    sess.recs = defs;
+    for (let i = 0; i < sess.recs.length; i++) {
+      const r = sess.recs[i];
+      VOICE.worker.postMessage({ cmd: 'rec', id: r.id, rate: 16000, grammar: r.grammar ? JSON.stringify(r.grammar) : undefined, alts: r.alts || 4, words: true });
+      await voiceWait('rec', (m) => m.id === r.id, 30000);
+      if (sess.ended || sess.done) return;
+    }
+    sess.ready = true;
+    for (let i = 0; i < sess.pcm16k.length; i++) voiceFeed(sess, sess.pcm16k[i]);
+    voiceFeed(sess, voiceSilence16k(400));
+    sess.recs.forEach((r) => VOICE.worker.postMessage({ cmd: 'final', id: r.id }));
+    clearTimeout(sess.finalTimer);
+    sess.finalTimer = setTimeout(() => voiceSessionDone(sess), 4500);
+  } catch (e) {
+    voiceSessionFail(e && e.code ? e : voiceErr('load', e && e.message));
+  }
+}
+
 function voiceSessionMsg(m) {
   const sess = VOICE.session;
   if (!sess || sess.engine !== 'offline') return;
@@ -584,17 +1055,21 @@ function voiceSessionMsg(m) {
     return;
   }
   if (m.ev === 'result' || m.ev === 'final') {
-    const o = voiceResultText(m.result);
-    if (voiceClean(o.text)) { r.texts.push(o.text); if (o.conf !== null) r.confs.push(o.conf); }
+    const alts = voiceResultAlts(m.result);
+    if (alts.length) {
+      r.segments.push(alts);
+      r.texts.push(alts[0].text);
+      if (alts[0].conf !== null) r.confs.push(alts[0].conf);
+    }
     if (m.ev === 'final') {
       r.finalDone = true;
       if (sess.recs.every((x) => x.finalDone)) voiceSessionDone(sess);
-    } else if (voiceClean(o.text)) {
-      // the model thinks the sentence is over: a shorter silence is enough now (a pause inside a sentence must not cut it)
+    } else if (alts.length) {
       sess.endpointSeen = true;
     }
   }
 }
+
 function voiceSessionDone(sess) {
   if (sess.done) return;
   sess.done = true; sess.ended = true;
@@ -612,36 +1087,50 @@ function voiceSessionDone(sess) {
   voiceDeliver(text, pick.conf);
 }
 
-/* ============================== the online engine (Chrome on Android and desktop) ============================== */
-const voicePref = () => (state.hints && state.hints.engine) || 'auto';
-const voiceMicSens = () => (state.hints && ['low', 'normal', 'high'].indexOf(state.hints.micSens) > -1 ? state.hints.micSens : 'normal');
-const voiceMicPause = () => (state.hints && ['fast', 'normal', 'long'].indexOf(state.hints.micPause) > -1 ? state.hints.micPause : 'normal');
-const voiceMicAcc = () => (state.hints && ['fast', 'balanced', 'strict'].indexOf(state.hints.micAcc) > -1 ? state.hints.micAcc : 'balanced');
+/* ============================== engine config & browser SR fallback ============================== */
+const voicePref = () => (typeof state !== 'undefined' && state.hints && state.hints.engine) || 'auto';
+const voiceMicSens = () => (typeof state !== 'undefined' && state.hints && ['low', 'normal', 'high'].indexOf(state.hints.micSens) > -1 ? state.hints.micSens : 'normal');
+const voiceMicPause = () => (typeof state !== 'undefined' && state.hints && ['fast', 'normal', 'long'].indexOf(state.hints.micPause) > -1 ? state.hints.micPause : 'normal');
+const voiceMicAcc = () => (typeof state !== 'undefined' && state.hints && ['fast', 'balanced', 'strict'].indexOf(state.hints.micAcc) > -1 ? state.hints.micAcc : 'balanced');
+const voiceMicStopMode = () => (typeof state !== 'undefined' && state.hints && ['auto', 'manual', 'hold'].indexOf(state.hints.micStopMode) > -1 ? state.hints.micStopMode : 'auto');
+
 function voiceMicConfig() {
   const s = voiceMicSens(), p = voiceMicPause(), a = voiceMicAcc();
   const sens = s === 'high' ? { minRms: 0.0055, floorMult: 2.1, runFrames: 2, levelGain: 13 }
-    : s === 'low' ? { minRms: 0.022, floorMult: 4.6, runFrames: 3, levelGain: 7 }
-    : { minRms: 0.011, floorMult: 3.2, runFrames: 2, levelGain: 9 };
-  const pause = p === 'fast' ? { endpointMs: 550, silentMs: 1000 }
-    : p === 'long' ? { endpointMs: 1250, silentMs: 2300 }
-    : { endpointMs: 800, silentMs: 1500 };
+    : s === 'low' ? { minRms: 0.022, floorMult: 4.5, runFrames: 3, levelGain: 7 }
+    : { minRms: 0.010, floorMult: 3.0, runFrames: 2, levelGain: 9.5 };
+  const pause = p === 'fast' ? { endpointMs: 650, silentMs: 1150 }
+    : p === 'long' ? { endpointMs: 1450, silentMs: 2600 }
+    : { endpointMs: 950, silentMs: 1900 };
   const acc = a === 'fast' ? { holdConf: 0.28, disagreeRatio: 0.25, needYesFree: 0.58, needGrammarFree: 0.44, needYesSolo: 0.72, needGrammarSolo: 0.62 }
     : a === 'strict' ? { holdConf: 0.62, disagreeRatio: 0.45, needYesFree: 0.78, needGrammarFree: 0.68, needYesSolo: 0.90, needGrammarSolo: 0.84 }
     : { holdConf: 0.42, disagreeRatio: 0.34, needYesFree: 0.70, needGrammarFree: 0.55, needYesSolo: 0.85, needGrammarSolo: 0.75 };
   return Object.assign({}, sens, pause, acc);
 }
-// Which engine answers the next tap? iPhone: only the on-device one (Safari has no Persian). Elsewhere: the browser's own, and the
-// on-device one after the browser's failed (no network, language missing…) or when the person chose it.
+
+// Returns 'cloud' (Gemini 16kHz WAV, works on iPhone too!), 'sr' (browser Web Speech), or 'offline' (Vosk WASM)
 function voiceEngine() {
   const env = voiceEnv();
   const pref = voicePref();
-  if (pref === 'online' && env.sr) return 'online';
-  if (env.ios || pref === 'offline' || !env.sr) return 'offline';
+  const onlineNet = typeof navigator === 'undefined' || navigator.onLine !== false;
   let nolang = false;
   try { nolang = localStorage.getItem('daftar-voice-nolang') === '1'; } catch (e) { /* ignore */ }
-  return VOICE.preferOffline || nolang ? 'offline' : 'online';
+
+  if (pref === 'offline') return 'offline';
+  if (pref === 'online') {
+    if (VOICE.cloud.available || !VOICE.cloud.checked) return 'cloud';
+    if (env.sr && !env.ios && !nolang) return 'sr';
+    return 'cloud';
+  }
+  // auto
+  if (onlineNet && !VOICE.preferOffline) {
+    if (VOICE.cloud.available) return 'cloud';
+    if (!VOICE.cloud.checked) return 'cloud';
+    if (env.sr && !env.ios && !nolang) return 'sr';
+  }
+  return 'offline';
 }
-// The best of the alternatives the browser offers: the one that makes sense for the question that was asked
+
 function voiceScoreAlt(t, conf, info) {
   let s = conf == null ? 0.5 : conf;
   try {
@@ -661,7 +1150,7 @@ function voiceScoreAlt(t, conf, info) {
       if (p.complete) s += 0.3;
       if (p.rec && p.rec.party) s += 0.2;
     }
-  } catch (e) { /* scoring is only a tie-breaker */ }
+  } catch (e) { /* ignore */ }
   return s;
 }
 function voicePickAlt(results, info) {
@@ -678,7 +1167,6 @@ function voicePickAlt(results, info) {
   }
   return parts.join(' ').replace(/\s+/g, ' ').trim();
 }
-// Some Android builds report every growing hypothesis as a new result («پانصد», «پانصد هزار»…): only the last of such a chain counts
 function voiceDedupe(all) {
   const t = (r) => (r && r[0] ? String(r[0].transcript || '').trim() : '');
   return all.filter((r, i) => { const a = t(r), b = t(all[i + 1]); return !(b && a && b.indexOf(a) === 0); });
@@ -695,9 +1183,8 @@ function voiceOnlineFail(sess, code, detail) {
   else if (code === 'denied') say(VOICE_MSG.denied);
   else if (code === 'nomic') say(VOICE_MSG.nomic);
   else {
-    // the browser's own recogniser is not available (offline, blocked, no Persian): the next tap uses the on-device one
     VOICE.preferOffline = true;
-    if (code === 'lang') { try { localStorage.setItem('daftar-voice-nolang', '1'); } catch (e) { /* ignore */ } }   // this browser cannot do Persian: stop trying it on every launch
+    if (code === 'lang') { try { localStorage.setItem('daftar-voice-nolang', '1'); } catch (e) { /* ignore */ } }
     if (code === 'net') say(VOICE_MSG.offline + ' اگر بستهٔ آفلاین را نصب کنید بدون اینترنت هم کار می‌کند.');
     else say(VOICE_MSG.lang + ' اگر بستهٔ آفلاین را نصب کنید این مشکل حل می‌شود.');
     if (VOICE.pack.installed) setChips([chip('امتحان با صدای آفلاین', 'voiceoff', ''), chip('بعداً', 'cancel')]);
@@ -711,16 +1198,15 @@ function voiceOnlineFail(sess, code, detail) {
   voicePaint(true); render();
   void detail;
 }
-function voiceStartOnline() {
+function voiceStartSR() {
   const SR = voiceSR();
-  const S = state.smart;
   const env = voiceEnv();
   if (!SR) { VOICE.preferOffline = true; voiceExplain(voiceErr('lang')); render(); return; }
   if (!env.secure) { voiceExplain(voiceErr('insecure')); render(); return; }
-  const sess = { id: ++VOICE.seq, engine: 'online', t0: Date.now(), rec: null, ended: false, stopping: false, done: false, results: null, ctxInfo: voiceContext(), err: '', gotSpeech: false };
+  const sess = { id: ++VOICE.seq, engine: 'sr', t0: Date.now(), rec: null, ended: false, stopping: false, done: false, results: null, ctxInfo: voiceContext(), err: '', gotSpeech: false };
   VOICE.session = sess;
   VOICE.used = true;
-  voiceSet({ state: 'preparing', partial: '', level: 0, error: '', engine: 'online', hint: sess.ctxInfo.hint });
+  voiceSet({ state: 'preparing', partial: '', level: 0, error: '', engine: 'sr', hint: sess.ctxInfo.hint });
   let rec;
   try { rec = new SR(); } catch (e) { voiceOnlineFail(sess, 'lang'); return; }
   sess.rec = rec;
@@ -746,17 +1232,14 @@ function voiceStartOnline() {
     const err = sess.err;
     if (text && (!err || err === 'no-speech' || err === 'aborted')) { voiceOnlineDone(sess, text); return; }
     if (err === 'not-allowed') return voiceOnlineFail(sess, 'denied');
-    if (err === 'service-not-allowed') return voiceOnlineFail(sess, 'lang');
-    if (err === 'language-not-supported') return voiceOnlineFail(sess, 'lang');
+    if (err === 'service-not-allowed' || err === 'language-not-supported') return voiceOnlineFail(sess, 'lang');
     if (err === 'network') return voiceOnlineFail(sess, 'net');
     if (err === 'audio-capture') return voiceOnlineFail(sess, 'nomic');
     if (err === 'aborted') return voiceOnlineFail(sess, 'aborted');
     if (text) return voiceOnlineDone(sess, text);
-    // ended by itself with nothing heard: no speech (a start that never produced audio at all points to a blocked service)
     return voiceOnlineFail(sess, Date.now() - sess.t0 < 700 && !sess.gotSpeech && !err ? 'lang' : 'nospeech');
   };
   try { rec.start(); } catch (e) { voiceOnlineFail(sess, 'lang'); return; }
-  void S;
 }
 function voiceOnlineDone(sess, text) {
   if (sess.done) return;
@@ -765,19 +1248,20 @@ function voiceOnlineDone(sess, text) {
   const v = voiceV();
   v.state = 'idle'; v.partial = ''; v.level = 0;
   voicePaint(true);
-  voiceDeliver(text, null);
+  let ctx = {};
+  try { ctx = typeof assistCtx === 'function' ? assistCtx() : {}; } catch (e) { ctx = {}; }
+  const fixed = typeof nluRepairVoice === 'function' ? nluRepairVoice(text, ctx) : text;
+  voiceDeliver(fixed, null);
 }
 function voiceStopOnline(sess) {
   if (sess.stopping) return;
   sess.stopping = true;
   voiceSet({ state: 'processing' });
   try { sess.rec.stop(); } catch (e) { voiceOnlineFail(sess, 'aborted'); return; }
-  // the browser answers with a result and «end»; if it never does, do not stay stuck
   setTimeout(() => { if (VOICE.session === sess && !sess.done) { try { sess.rec.abort(); } catch (e) { /* ignore */ } setTimeout(() => { if (!sess.done) voiceOnlineFail(sess, 'nospeech'); }, 400); } }, 5000);
 }
 
 /* ============================== what was heard goes to the assistant ============================== */
-// low: the engine was not sure — the sentence goes into the box to be checked instead of being sent
 function voiceDeliver(text, conf) {
   const S = state.smart;
   const cfg = voiceMicConfig();
@@ -794,47 +1278,90 @@ function voiceDeliver(text, conf) {
   chatSend(text, 'voice');
 }
 
-/* ============================== cancelling, the button, the panel ============================== */
+/* ============================== cancelling, the button, hold-to-talk, the panel ============================== */
 function voiceCancel() {
   const sess = VOICE.session;
   if (!sess) return;
   voiceRelease(voiceIdleMs());
   sess.ended = true; sess.done = true;
   clearTimeout(sess.finalTimer);
-  if (sess.engine === 'online') { try { sess.rec.abort(); } catch (e) { /* ignore */ } } else { voiceRelCapture(sess); voiceFreeRecs(sess); }
+  if (sess.engine === 'sr') { try { sess.rec.abort(); } catch (e) { /* ignore */ } }
+  else { voiceRelCapture(sess); voiceFreeRecs(sess); }
   VOICE.session = null;
+  VOICE._holdActive = false;
   const v = voiceV();
   if (v) { v.state = 'idle'; v.partial = ''; v.level = 0; }
   voicePaint(true);
 }
 const voiceStop = voiceCancel;
+
+function voiceBeginListening(engOverride) {
+  const v = voiceV();
+  if (!v) return;
+  if (v.state === 'processing') return;
+  chatFlush();
+  v.error = '';
+  const ta = document.getElementById('chat-input');
+  if (ta && document.activeElement === ta) ta.blur();
+  if (typeof buzz === 'function') buzz(10);
+  const eng = engOverride || voiceEngine();
+  if (eng === 'sr') voiceStartSR();
+  else voiceStartCaptureSession(eng);
+}
+
 function voiceToggle() {
+  if (Date.now() < VOICE._suppressClickUntil) return;
   const v = voiceV();
   if (!v) return;
   if (VOICE.dl.active) { voicePaint(true); return; }
   const sess = VOICE.session;
   if (sess && !sess.ended) {
     if (v.state === 'processing') return;
-    if (sess.engine === 'online') { voiceStopOnline(sess); return; }
-    // still loading and nothing said yet: the tap means «never mind»
-    if (v.state === 'preparing' && !sess.speech) { voiceCancel(); return; }
+    if (sess.engine === 'sr') { voiceStopOnline(sess); return; }
+    if (v.state === 'preparing' && !sess.speech && sess.pcmSamples < 8000) { voiceCancel(); return; }
     voiceStopListening(sess, 'stop');
     return;
   }
-  if (v.state === 'processing') return;
-  chatFlush();
-  v.error = '';
-  const ta = document.getElementById('chat-input');
-  if (ta && document.activeElement === ta) ta.blur();   // the keyboard would cover the conversation while someone speaks
-  if (typeof buzz === 'function') buzz(10);
-  if (voiceEngine() === 'online') voiceStartOnline(); else voiceStartOffline();
+  voiceBeginListening();
 }
-// The person's own first tap after choosing «offline» from a chip
+
+function voiceHoldStart() {
+  if (voiceMicStopMode() !== 'hold') return;
+  const v = voiceV();
+  if (!v || v.state === 'processing' || VOICE.dl.active) return;
+  if (VOICE.session && !VOICE.session.ended) return;
+  VOICE._holdActive = true;
+  VOICE._holdAt = Date.now();
+  VOICE._suppressClickUntil = Date.now() + 900;
+  voiceBeginListening();
+}
+
+function voiceHoldEnd(cancelled) {
+  if (!VOICE._holdActive) return;
+  VOICE._holdActive = false;
+  VOICE._suppressClickUntil = Date.now() + 500;
+  const sess = VOICE.session;
+  if (!sess || sess.ended) return;
+  const heldMs = Date.now() - VOICE._holdAt;
+  if (cancelled) {
+    voiceCancel();
+    return;
+  }
+  if (heldMs < 320 && !sess.speech) {
+    voiceCancel();
+    voiceFlash('هنگام صحبت انگشت را روی دکمه نگه دارید.');
+    return;
+  }
+  if (sess.engine === 'sr') voiceStopOnline(sess);
+  else voiceStopListening(sess, 'hold');
+}
+
 function voiceUseOffline() { VOICE.preferOffline = true; voiceToggle(); }
 const _vBars = '<i></i><i></i><i></i><i></i><i></i>';
 function voicePanelHtml() {
   const v = voiceV() || {};
   const D = VOICE.dl;
+  const stopMode = voiceMicStopMode();
   if (D.active) {
     return `<div class="cv-row"><span class="cv-main"><b>${esc(D.msg || 'دانلود بستهٔ صدا…')}</b><small>${D.mirror ? 'از نسخهٔ عمومی مدل' : 'روی همین گوشی ذخیره می‌شود'}؛ صفحه را نبندید.</small></span><button class="chip sm" data-action="chat" data-act="dlcancel">لغو</button></div>
       <div class="cv-bar"><i style="width:${D.pct}%"></i></div>`;
@@ -844,10 +1371,15 @@ function voicePanelHtml() {
       <div class="cv-bar"><i style="width:${VOICE.loadPct}%"></i></div>${v.partial ? `<div class="cv-text">${esc(v.partial)}</div>` : ''}`;
   }
   if (v.state === 'preparing' || v.state === 'listening') {
-    return `<div class="cv-row"><span class="cv-lvl${v.engine === 'online' ? ' breathe' : ''}" aria-hidden="true">${_vBars}</span><span class="cv-main"><b>در حال شنیدن…</b><small>${esc(v.hint || '')}</small></span><button class="chip sm on" data-action="chat" data-act="micstop">تمام</button></div>${v.partial ? `<div class="cv-text">${esc(v.partial)}</div>` : ''}`;
+    const modeSub = stopMode === 'hold' ? 'تا پایان صحبت دکمه را نگه دارید…'
+      : stopMode === 'manual' ? 'پس از پایان صحبت دکمهٔ «تمام» را بزنید'
+      : (v.hint || '');
+    const title = v.engine === 'cloud' ? 'در حال شنیدن… (هوش مصنوعی)' : v.engine === 'sr' ? 'در حال شنیدن… (آنلاین)' : 'در حال شنیدن… (آفلاین)';
+    return `<div class="cv-row"><span class="cv-lvl${v.engine === 'sr' ? ' breathe' : ''}" aria-hidden="true">${_vBars}</span><span class="cv-main"><b>${title}</b><small>${esc(modeSub)}</small></span>${stopMode === 'hold' ? '' : '<button class="chip sm on" data-action="chat" data-act="micstop">تمام</button>'}</div>${v.partial ? `<div class="cv-text">${esc(v.partial)}</div>` : ''}`;
   }
   if (v.state === 'processing') {
-    return `<div class="cv-row"><span class="cv-spin" aria-hidden="true"></span><span class="cv-main"><b>در حال تشخیص…</b><small>${esc(v.partial || '')}</small></span></div>`;
+    const title = v.engine === 'cloud' ? 'در حال پردازش با هوش مصنوعی…' : 'در حال تشخیص…';
+    return `<div class="cv-row"><span class="cv-spin" aria-hidden="true"></span><span class="cv-main"><b>${title}</b><small>${esc(v.partial || '')}</small></span></div>`;
   }
   if (v.error) {
     return `<div class="cv-row"><span class="cv-main"><b>${esc(v.error)}</b></span><button class="chip sm" data-action="chat" data-act="voiceok">باشه</button></div>`;
@@ -868,11 +1400,13 @@ function chatPatchVoice() {
   if (box.dataset.h !== html) { box.innerHTML = html; box.dataset.h = html; }
   box.hidden = !html;
   const st = v.state || 'idle';
+  const holdMode = voiceMicStopMode() === 'hold';
+  mic.classList.toggle('hold-mode', holdMode);
   if (mic.dataset.vs !== st) {
     mic.dataset.vs = st;
     mic.innerHTML = micButtonHtml(st);
     mic.classList.toggle('rec', st === 'listening' || st === 'preparing');
-    mic.setAttribute('aria-label', st === 'listening' ? 'پایان گفتن' : st === 'idle' ? 'گفتن با صدا' : 'در حال آماده‌سازی صدا');
+    mic.setAttribute('aria-label', st === 'listening' ? 'پایان گفتن' : st === 'idle' ? (holdMode ? 'نگه دارید و بگویید' : 'گفتن با صدا') : 'در حال آماده‌سازی صدا');
     mic.setAttribute('aria-pressed', st === 'listening' ? 'true' : 'false');
   }
   if (typeof chatPatchHead === 'function') { chatPatchHead(); chatPatchChips(); }
@@ -897,7 +1431,6 @@ function voicePaint(force) {
   _vpAt = now;
   try { chatPatchVoice(); voicePatchSettings(); } catch (e) { console.error(e); }
 }
-// The pack came down: say so, and say what happens next
 function voiceAfterDownload(ok) {
   const S = state.smart;
   if (!S || !S.msgs) return;
@@ -918,49 +1451,55 @@ function voiceAfterDownload(ok) {
     } else if (D.err === 'cancel') {
       say('دانلود لغو شد.'); setChips(idleChips());
     } else {
-      say((VOICE_MSG[D.err] || VOICE_MSG.net) + (D.detail ? '' : ''));
+      say(VOICE_MSG[D.err] || VOICE_MSG.net);
       setChips([chip('دوباره دانلود', 'voicedl', D.mirror ? 'mirror' : ''), chip('بعداً', 'cancel')]);
     }
   }
   S.scroll = true;
   render();
 }
-// Opening the chat: if the person has used the microphone before, get the model ready so the first tap is instant
 let _warmDone = false;
 function voiceWarm() {
   if (_warmDone) return;
   _warmDone = true;
+  voiceCloudCheck();
   let used = false, crashes = 0;
   try { used = localStorage.getItem('daftar-voice-used') === '1'; crashes = +localStorage.getItem('daftar-voice-crashes') || 0; } catch (e) { /* ignore */ }
   if (!used || crashes > 0 || VOICE.crashed || voiceEngine() !== 'offline' || voiceEnv().ios) return;
   voicePackCheck().then((p) => { if (p.installed && state.route === 'smart') voiceLoad().then(() => voiceRelease(), () => {}); });
 }
-// Called after every render: the chat keeps the model warm, any other screen lets it go a little later
 function voiceRoute() {
   if (typeof state === 'undefined' || !state) return;
-  if (state.route === 'smart' && state.authScreen === 'app') voiceWarm();
-  else {
+  if (state.route === 'smart' && state.authScreen === 'app') {
+    voiceWarm();
+  } else {
     _warmDone = false;
     if (VOICE.session) voiceCancel();
     voiceRelease(15000);
+    if ((state.route === 'voiceSettings' || state.route === 'settings') && !VOICE.cloud.checked) voiceCloudCheck();
   }
 }
-// leaving the page or the app while listening: stop, do not keep the microphone
-document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState !== 'hidden') return;
-  if (VOICE.session) voiceCancel();
-  if (voiceEnv().ios) voiceTerminate();   // a page that sits in the background holding 250 MB is the first one iOS closes
-});
-window.addEventListener('pagehide', () => { if (VOICE.session) voiceCancel(); });
+if (typeof document !== 'undefined' && document.addEventListener) {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'hidden') return;
+    if (VOICE.session) voiceCancel();
+    if (voiceEnv().ios) voiceTerminate();
+  });
+}
+if (typeof window !== 'undefined' && window.addEventListener) {
+  window.addEventListener('pagehide', () => { if (VOICE.session) voiceCancel(); });
+}
 
-/* ============================== settings: «دستیار صوتی», the pack, and the microphone test ============================== */
+/* ============================== settings: «تنظیمات میکروفن», pack, and live hybrid test ============================== */
 const VOICE_TEST_PHRASE = 'پانصد هزار تومان از علی گرفتم';
 const mb = (n) => faDigits(Math.max(1, Math.round(n / 1e6)));
 const voiceDec = (n) => faDigits(n.toFixed(1)).replace('.', '٫');
 function voiceYes(ok) { return `<b class="vs-ok ${ok ? 'y' : 'n'}">${ok ? '✓' : '✗'}</b>`; }
+
 function voiceDiagRows() {
   const env = voiceEnv(), P = VOICE.pack;
   const rows = [
+    ['هوش مصنوعی آنلاین (سرور)', VOICE.cloud.available ? 'فعال و آماده' : VOICE.cloud.checked ? 'کلید سرور تنظیم نشده' : 'در حال بررسی…', VOICE.cloud.available],
     ['آیفون یا آیپد', env.ios ? 'بله' : 'خیر', null],
     ['نصب‌شده روی صفحهٔ اصلی', env.standalone ? 'بله' : 'خیر', null],
     ['آدرس امن (https)', env.secure ? 'بله' : 'خیر', env.secure],
@@ -969,12 +1508,11 @@ function voiceDiagRows() {
     ['WebAssembly', env.wasm ? 'هست' : 'نیست', env.wasm],
     ['اجرای پس‌زمینه (Worker)', env.worker ? 'هست' : 'نیست', env.worker],
     ['حافظهٔ ذخیره (Cache)', env.cache ? 'هست' : 'نیست', env.cache],
-    ['صدا (AudioContext)', env.ac ? 'هست' : 'نیست', env.ac],
-    ['بستهٔ صدای آفلاین', P.installed ? 'نصب‌شده' : 'نصب نیست', null]
+    ['صدا (AudioContext · 16kHz)', env.ac ? 'هست' : 'نیست', env.ac],
+    ['بستهٔ صدای آفلاین', P.installed ? 'نصب‌شده' : 'نصب نیست', P.installed]
   ];
-  if (navigator.deviceMemory) rows.push(['حافظهٔ دستگاه', '≈ ' + faDigits(navigator.deviceMemory) + ' گیگابایت', null]);
-  if (VOICE.loadMs) rows.push(['آخرین بارگذاری مدل', voiceDec(VOICE.loadMs / 1000) + ' ثانیه · حافظه ' + mb(VOICE.heap) + ' مگابایت', null]);
-  if (VOICE.parts) rows.push(['بازکردن بسته', VOICE.nativeParts ? 'با ابزار خود مرورگر' : 'با کد داخلی', null]);
+  if (typeof navigator !== 'undefined' && navigator.deviceMemory) rows.push(['حافظهٔ دستگاه', '≈ ' + faDigits(navigator.deviceMemory) + ' گیگابایت', null]);
+  if (VOICE.loadMs) rows.push(['آخرین بارگذاری مدل آفلاین', voiceDec(VOICE.loadMs / 1000) + ' ثانیه · حافظه ' + mb(VOICE.heap) + ' مگابایت', null]);
   return rows;
 }
 function voiceTestHtml() {
@@ -983,82 +1521,112 @@ function voiceTestHtml() {
   let out = '<div class="vs-test">';
   if (T.running) {
     const say1 = T.phase === 'record' ? `<div class="vs-say">الان بگویید: <b>«${esc(VOICE_TEST_PHRASE)}»</b></div>` : '';
-    const label = { mic: 'در حال گرفتن اجازهٔ میکروفن…', record: 'در حال شنیدن (چند ثانیه)…', load: 'در حال آماده‌سازی مدل صدا…', decode: 'در حال تشخیص…' }[T.phase] || '…';
+    const label = { mic: 'در حال گرفتن اجازهٔ میکروفن…', record: 'در حال شنیدن (۴٫۵ ثانیه)…', cloud: 'در حال ارسال به هوش مصنوعی آنلاین…', load: 'در حال آماده‌سازی مدل آفلاین…', decode: 'در حال تشخیص آفلاین…' }[T.phase] || '…';
     out += `<div class="cv-row"><span class="cv-lvl" aria-hidden="true">${_vBars}</span><span class="cv-main"><b>${label}</b></span></div>${say1}`;
   }
   out += T.steps.map((x) => `<div class="vs-step">${x.ok === null ? '<b class="vs-ok">•</b>' : voiceYes(x.ok)}<span><b>${esc(x.label)}</b>${x.detail ? `<small>${esc(x.detail)}</small>` : ''}</span></div>`).join('');
   return out + '</div>';
 }
+
 const VOICE_SENS_LBL = { low: 'کم', normal: 'معمول', high: 'زیاد' };
 const VOICE_PAUSE_LBL = { fast: 'سریع', normal: 'معمول', long: 'زیاد' };
 const VOICE_ACC_LBL = { fast: 'روان', balanced: 'متعادل', strict: 'دقیق' };
-const VOICE_PREF_LBL = { auto: 'خودکار', offline: 'فقط آفلاین', online: 'فقط آنلاین' };
+const VOICE_STOP_LBL = { auto: 'خودکار', manual: 'دستی', hold: 'نگه‌داشتن' };
+const VOICE_PREF_LBL = { auto: 'خودکار (ترکیبی)', offline: 'فقط آفلاین', online: 'فقط آنلاین' };
+
 function voiceSummaryInfo() {
   if (!VOICE.pack.known && !VOICE._checking) { VOICE._checking = true; voicePackCheck().then(() => { VOICE._checking = false; voicePaint(true); }); }
+  if (!VOICE.cloud.checked && !VOICE.cloud.checking) voiceCloudCheck();
   const P = VOICE.pack, D = VOICE.dl, pref = voicePref(), eng = voiceEngine();
-  const ready = P.installed || eng === 'online';
-  const badge = D.active ? faDigits(D.pct) + '٪' : (eng === 'online' ? 'آنلاین' : P.installed ? 'آماده' : 'نیاز به بسته');
+  const onlineReady = eng === 'cloud' || eng === 'sr';
+  const ready = P.installed || (onlineReady && VOICE.cloud.available);
+  const badge = D.active ? faDigits(D.pct) + '٪' : (eng === 'cloud' && VOICE.cloud.available ? 'هوش مصنوعی' : P.installed ? 'آماده' : eng === 'sr' ? 'مرورگر' : 'نیاز به بسته');
   const badgeCls = D.active ? 'pri' : (ready ? 'pos' : '');
-  const sub = VOICE_PREF_LBL[pref] + ' · حساسیت ' + VOICE_SENS_LBL[voiceMicSens()] + ' · دقت ' + VOICE_ACC_LBL[voiceMicAcc()];
+  const sub = VOICE_PREF_LBL[pref] + ' · ' + VOICE_STOP_LBL[voiceMicStopMode()] + ' · حساسیت ' + VOICE_SENS_LBL[voiceMicSens()];
   return { badge, badgeCls, sub };
 }
+
 function voiceSettingsInner() {
   const env = voiceEnv(), P = VOICE.pack, D = VOICE.dl, pref = voicePref();
   const eng = voiceEngine();
-  const sens = voiceMicSens(), pause = voiceMicPause(), acc = voiceMicAcc();
-  const isCustomTuning = sens !== 'normal' || pause !== 'normal' || acc !== 'balanced';
-  const ready = P.installed || eng === 'online';
-  const status = eng === 'online' ? 'متصل به موتور آنلاین مرورگر' : P.installed ? 'آفلاین · پردازش کامل روی همین گوشی' : 'آفلاین · بستهٔ صدا هنوز نصب نشده';
+  const sens = voiceMicSens(), pause = voiceMicPause(), acc = voiceMicAcc(), stopMode = voiceMicStopMode();
+  const isCustomTuning = sens !== 'normal' || pause !== 'normal' || acc !== 'balanced' || stopMode !== 'auto';
+  const onlineReady = VOICE.cloud.available || (env.sr && !env.ios);
+  const ready = P.installed || onlineReady;
+
+  let heroTitle = 'بستهٔ صدای آفلاین نصب نیست';
+  let heroSub = 'برای استفاده بدون اینترنت بستهٔ آفلاین را دانلود کنید';
+  if (VOICE.cloud.available && P.installed && pref === 'auto') {
+    heroTitle = 'حالت ترکیبی (هوش مصنوعی + آفلاین) آماده است';
+    heroSub = 'آنلاین با هوش مصنوعی و در نبود اینترنت به صورت آفلاین روی دستگاه';
+  } else if (eng === 'cloud' && VOICE.cloud.available) {
+    heroTitle = 'هوش مصنوعی آنلاین فعال است';
+    heroSub = 'تشخیص دقیق فارسی روی آیفون و اندروید · نیازمند اینترنت';
+  } else if (P.installed) {
+    heroTitle = 'میکروفن آفلاین تقویت‌شده آماده است';
+    heroSub = 'پردازش کامل روی همین دستگاه · بدون نیاز به اینترنت';
+  } else if (eng === 'sr') {
+    heroTitle = 'متصل به موتور آنلاین مرورگر';
+    heroSub = 'در نبود اینترنت بستهٔ آفلاین لازم است';
+  }
 
   let out = '';
-  // Hero status strip
+  // Hero status strip (zero-pill typography: clean icon + status hierarchy)
   out += `<div class="vs-hero">
     <span class="s-ic ${ready ? 'pos' : 'pri'}">${icon('mic', 20)}</span>
     <span class="s-main">
-      <span class="t1">${eng === 'online' ? 'حالت آنلاین فعال است' : P.installed ? 'میکروفن آفلاین آماده است' : 'بستهٔ صدای آفلاین نصب نیست'}</span>
-      <span class="t2">${esc(status)}</span>
+      <span class="t1">${esc(heroTitle)}</span>
+      <span class="t2">${esc(heroSub)}</span>
     </span>
-    <span class="s-badge ${ready ? 'pos' : 'pri'}">${eng === 'online' ? 'آنلاین' : P.installed ? 'آماده' : 'نیاز به بسته'}</span>
   </div>`;
 
-  // Group 1: Engine & Offline pack
+  // Group 1: Hybrid engine & Offline pack
   out += `<div class="section-label">موتور و نسخهٔ صوتی</div><div class="s-group vs-card">`;
   out += `<div class="vs-pad">
     <div class="s-row-top">
       <span class="s-ic pri">${icon('spark', 18)}</span>
-      <span class="s-main"><span class="t1">نحوهٔ تشخیص گفتار</span><span class="t2">${env.ios ? 'در آیفون، Safari فارسی را ندارد و از نسخهٔ آفلاین استفاده می‌شود.' : 'خودکار در صورت نبود اینترنت به نسخهٔ آفلاین می‌رود.'}</span></span>
+      <span class="s-main"><span class="t1">نحوهٔ تشخیص گفتار</span><span class="t2">${pref === 'auto' ? 'با اینترنت از هوش مصنوعی دقیق و بدون اینترنت از بستهٔ آفلاین استفاده می‌شود' : pref === 'online' ? 'تشخیص گفتار فقط با اینترنت (هوش مصنوعی ابری)' : 'پردازش صددرصد آفلاین روی حافظهٔ دستگاه'}</span></span>
     </div>
     <div class="seg" data-seg="vengine">
-      <button class="${pref === 'auto' ? 'on' : ''}" data-action="voiceSet" data-value="auto">خودکار</button>
+      <button class="${pref === 'auto' ? 'on' : ''}" data-action="voiceSet" data-value="auto">خودکار (ترکیبی)</button>
+      <button class="${pref === 'online' ? 'on' : ''}" data-action="voiceSet" data-value="online">فقط آنلاین</button>
       <button class="${pref === 'offline' ? 'on' : ''}" data-action="voiceSet" data-value="offline">فقط آفلاین</button>
-      <button class="${pref === 'online' ? 'on' : ''}"${env.sr ? ' data-action="voiceSet" data-value="online"' : ' disabled style="opacity:.4"'}>فقط آنلاین</button>
     </div>
-    ${env.sr && !env.ios ? '<div class="vs-tip">آنلاین دقت بالاتری دارد ولی اینترنت می‌خواهد؛ آفلاین بدون اینترنت و فقط روی گوشی شما کار می‌کند.</div>' : ''}
+    <div class="vs-tip">${VOICE.cloud.available ? 'هوش مصنوعی آنلاین فعال است و در آیفون/آیپد هم کامل کار می‌کند.' : 'در صورت نبود کلید هوش مصنوعی روی سرور، سیستم به‌صورت خودکار روی موتور آفلاین دستگاه می‌ماند.'}</div>
   </div>`;
   if (D.active) {
     out += `<div class="vs-pad"><div class="cv-row"><span class="cv-main"><b>${esc(D.msg || 'دانلود بستهٔ صدا…')}</b><small>صفحه را نبندید؛ اگر قطع شود از همان‌جا ادامه می‌دهد.</small></span><button class="chip sm" data-action="voiceCancelDl">لغو</button></div><div class="cv-bar"><i style="width:${D.pct}%"></i></div></div>`;
   } else if (P.installed) {
-    out += `<div class="s-row"><span class="s-ic pos">${icon('check', 18)}</span><span class="s-main"><span class="t1">بستهٔ صدای آفلاین فارسی</span><span class="t2">${mb(P.zsize || P.bytes)} مگابایت روی حافظهٔ دستگاه · بدون نیاز به اینترنت</span></span><button class="chip sm" data-action="voiceRemove">حذف</button></div>`;
+    out += `<div class="s-row"><span class="s-ic pos">${icon('check', 18)}</span><span class="s-main"><span class="t1">بستهٔ صدای آفلاین فارسی</span><span class="t2">${mb(P.zsize || P.bytes)} مگابایت روی حافظهٔ دستگاه · بهینه‌شده برای ۱۶ کیلوهرتز</span></span><button class="chip sm" data-action="voiceRemove">حذف</button></div>`;
   } else {
     const useMirror = VOICE.hasLocal === false || D.err === 'nomanifest';
     const dlVal = useMirror ? 'mirror' : '';
     const dlMb = useMirror ? mb(VOICE_MIRROR.size) : '۶۲';
     const errMsg = D.err && D.err !== 'nomanifest' && D.err !== 'cancel' ? `<div class="vs-err">${esc(VOICE_MSG[D.err] || VOICE_MSG.net)}</div>` : '';
     const infoNote = D.err === 'nomanifest' ? `<div class="vs-note">بستهٔ محلی روی این سرور نیست؛ بستهٔ صدای فارسی مستقیم دانلود می‌شود (≈ ${mb(VOICE_MIRROR.size)} مگابایت).</div>` : '';
-    out += `<div class="vs-pad"><div class="s-row-top"><span class="s-ic blu">${icon('phone', 18)}</span><span class="s-main"><span class="t1">بستهٔ صدای آفلاین نصب نیست</span><span class="t2">حدود ${dlMb} مگابایت، یک بار دانلود می‌شود${env.ios ? ' · در آیفون ضروری است' : ''}</span></span><button class="chip sm on" data-action="voiceDownload" data-value="${dlVal}">دانلود</button></div>${errMsg}${infoNote}</div>`;
+    out += `<div class="vs-pad"><div class="s-row-top"><span class="s-ic blu">${icon('phone', 18)}</span><span class="s-main"><span class="t1">بستهٔ صدای آفلاین نصب نیست</span><span class="t2">حدود ${dlMb} مگابایت، یک بار دانلود می‌شود${env.ios ? ' · برای آیفون پیشنهاد می‌شود' : ''}</span></span><button class="chip sm on" data-action="voiceDownload" data-value="${dlVal}">دانلود</button></div>${errMsg}${infoNote}</div>`;
   }
   out += '</div>';
 
-  // Group 2: Sensitivity, pause & accuracy
+  // Group 2: Sensitivity, pause, stop mode & accuracy
   out += `<div class="row-between" style="margin:var(--gap-section) 4px 8px">
-    <span class="section-label" style="margin:0">حساسیت و دقت میکروفن</span>
+    <span class="section-label" style="margin:0">حساسیت، پایان ضبط و دقت</span>
     ${isCustomTuning ? '<button class="chip sm" data-action="micReset">پیش‌فرض</button>' : ''}
   </div>
   <div class="s-group vs-card">
     <div class="vs-pad">
       <div class="s-row-top">
+        <span class="s-main"><span class="t1">روش پایان ضبط</span><span class="t2">${stopMode === 'auto' ? 'توقف خودکار پس از سکوت' : stopMode === 'manual' ? 'تا زمان زدن دکمهٔ «تمام» ضبط ادامه دارد' : 'با نگه‌داشتن دکمهٔ میکروفن صحبت کنید'}</span></span>
+      </div>
+      <div class="seg" data-seg="micstop">
+        <button class="${stopMode === 'auto' ? 'on' : ''}" data-action="micStopModeSet" data-value="auto">خودکار</button>
+        <button class="${stopMode === 'manual' ? 'on' : ''}" data-action="micStopModeSet" data-value="manual">توقف دستی</button>
+        <button class="${stopMode === 'hold' ? 'on' : ''}" data-action="micStopModeSet" data-value="hold">نگه‌داشتن دکمه</button>
+      </div>
+    </div>
+    <div class="vs-pad">
+      <div class="s-row-top">
         <span class="s-main"><span class="t1">حساسیت دریافت صدا</span><span class="t2">${sens === 'low' ? 'فیلتر قوی‌تر برای مغازه و محیط شلوغ' : sens === 'high' ? 'مناسب اتاق ساکت یا صحبت آرام' : 'متعادل برای استفادهٔ روزمره'}</span></span>
-        <span class="s-badge">${VOICE_SENS_LBL[sens]}</span>
       </div>
       <div class="seg" data-seg="micsens">
         <button class="${sens === 'low' ? 'on' : ''}" data-action="micSensSet" data-value="low">کم (شلوغ)</button>
@@ -1068,8 +1636,7 @@ function voiceSettingsInner() {
     </div>
     <div class="vs-pad">
       <div class="s-row-top">
-        <span class="s-main"><span class="t1">مکث پایان جمله</span><span class="t2">${pause === 'fast' ? 'بلافاصله پس از مکث کوتاه، گوش دادن تمام می‌شود' : pause === 'long' ? 'فرصت بیشتر بین کلمات برای جملات طولانی' : 'توقف متعادل بعد از پایان صحبت'}</span></span>
-        <span class="s-badge">${VOICE_PAUSE_LBL[pause]}</span>
+        <span class="s-main"><span class="t1">مکث پایان جمله</span><span class="t2">${pause === 'fast' ? 'پس از مکث کوتاه، گوش دادن تمام می‌شود' : pause === 'long' ? 'فرصت بیشتر بین کلمات برای جملات طولانی و اعداد' : 'توقف متعادل بعد از پایان صحبت'}</span></span>
       </div>
       <div class="seg" data-seg="micpause">
         <button class="${pause === 'fast' ? 'on' : ''}" data-action="micPauseSet" data-value="fast">سریع</button>
@@ -1080,7 +1647,6 @@ function voiceSettingsInner() {
     <div class="vs-pad">
       <div class="s-row-top">
         <span class="s-main"><span class="t1">دقت و تأیید خودکار</span><span class="t2">${acc === 'fast' ? 'حداکثر سرعت ارسال بدون توقف بازبینی' : acc === 'strict' ? 'جملات مشکوک را اول برای بررسی در کادر می‌گذارد' : 'تعادل بین سرعت ارسال و جلوگیری از خطا'}</span></span>
-        <span class="s-badge">${VOICE_ACC_LBL[acc]}</span>
       </div>
       <div class="seg" data-seg="micacc">
         <button class="${acc === 'fast' ? 'on' : ''}" data-action="micAccSet" data-value="fast">روان</button>
@@ -1095,14 +1661,14 @@ function voiceSettingsInner() {
     <div class="vs-pad">
       <div class="s-row-top" style="gap:10px">
         <span class="s-ic blu">${icon('mic', 18)}</span>
-        <span class="s-main"><span class="t1">آزمایش میکروفن و تشخیص صدا</span><span class="t2">بررسی دسترسی میکروفن، بلندی صدا و سرعت تشخیص</span></span>
+        <span class="s-main"><span class="t1">آزمایش میکروفن و تشخیص صدا</span><span class="t2">تست هم‌زمان کیفیت ضبط ۱۶ کیلوهرتز، هوش مصنوعی آنلاین و مدل آفلاین</span></span>
       </div>
       <button class="ghost-btn vs-btn" data-action="voiceTest"${VOICE.test && VOICE.test.running ? ' disabled' : ''}>${icon('mic', 15)} ${VOICE.test && VOICE.test.running ? 'در حال آزمایش…' : 'شروع آزمایش میکروفن'}</button>
       ${voiceTestHtml()}
     </div>
     <button class="s-row" data-action="voiceDiag">
       <span class="s-ic">${icon('settings', 17)}</span>
-      <span class="s-main"><span class="t1">جزئیات فنی دستگاه</span><span class="t2">${VOICE.showDiag ? 'بستن مشخصات مرورگر و مدل' : 'نمایش وضعیت مرورگر، حافظه و مدل صدا'}</span></span>
+      <span class="s-main"><span class="t1">جزئیات فنی دستگاه</span><span class="t2">${VOICE.showDiag ? 'بستن مشخصات مرورگر و مدل' : 'نمایش وضعیت سرویس ابری، مرورگر و مدل'}</span></span>
       <span class="s-chev" style="transform:${VOICE.showDiag ? 'rotate(90deg)' : 'scaleX(-1)'}">${icon('back', 14)}</span>
     </button>`;
   if (VOICE.showDiag) out += '<div class="vs-diag-wrap">' + voiceDiagRows().map((r) => `<div class="vs-d"><span>${esc(r[0])}</span><span>${r[2] === null ? '' : voiceYes(r[2])} ${esc(r[1])}</span></div>`).join('') + '</div>';
@@ -1111,9 +1677,10 @@ function voiceSettingsInner() {
 }
 function renderVoiceSettings() {
   if (!VOICE.pack.known && !VOICE._checking) { VOICE._checking = true; voicePackCheck().then(() => { VOICE._checking = false; voicePaint(true); }); }
+  if (!VOICE.cloud.checked && !VOICE.cloud.checking) voiceCloudCheck();
   let out = '<div class="screen">';
   out += `<div style="display:flex;align-items:center;gap:11px;margin:6px 0 4px">${backBtn()}
-    <span style="flex:1 1 auto;min-width:0"><span style="display:block;font-size:21px;font-weight:700">تنظیمات میکروفن</span><span style="display:block;font-size:11.5px;color:var(--mut);margin-top:2px">تنظیم نسخهٔ آنلاین و آفلاین، حساسیت و دقت تشخیص</span></span></div>`;
+    <span style="flex:1 1 auto;min-width:0"><span style="display:block;font-size:21px;font-weight:700">تنظیمات میکروفن</span><span style="display:block;font-size:11.5px;color:var(--mut);margin-top:2px">تشخیص ترکیبی آنلاین و آفلاین، حساسیت و پایان ضبط</span></span></div>`;
   out += `<div id="voice-settings">${voiceSettingsInner()}</div>`;
   out += '</div>';
   out += renderNav();
@@ -1138,7 +1705,6 @@ function voicePatchSettings() {
     if (sub) sub.textContent = info.sub;
   }
 }
-// What the assistant has learned, and the one question it may ask about slang («۵۰ تومن»)
 function assistSettingsHtml() {
   const H = hintsOf();
   const sl = H.slang === 1 || H.slang === 1000 || H.slang === 1000000 ? H.slang : null;
@@ -1157,7 +1723,7 @@ function assistSettingsHtml() {
   </div>`;
 }
 
-/* ---- the microphone test: does sound arrive, is it loud enough, does the model understand it, how fast ---- */
+/* ---- live hybrid microphone test ---- */
 async function voiceSelfTest() {
   if (VOICE.test && VOICE.test.running) return;
   if (VOICE.session) voiceCancel();
@@ -1165,67 +1731,97 @@ async function voiceSelfTest() {
   const T = VOICE.test = { running: true, phase: 'mic', steps: [], level: 0, peak: 0 };
   const add = (ok, label, detail) => { T.steps.push({ ok, label, detail: detail || '' }); voicePaint(true); };
   const cap = { ac: null, stream: null, src: null, proc: null, mute: null };
-  const chunks = [];
-  let rate = 16000;
+  const chunks16k = [];
+  let srcRate = 48000;
   voicePaint(true);
   try {
-    if (!env.secure) throw voiceErr('insecure');
-    if (!env.media) throw voiceErr('insecure');
+    if (!env.secure || !env.media) throw voiceErr('insecure');
     if (!env.ac) throw voiceErr('noaudio');
-    // the context and the permission request are created right inside the tap (iOS insists)
     cap.ac = new (window.AudioContext || window.webkitAudioContext)();
     if (cap.ac.resume) cap.ac.resume().catch(() => {});
-    rate = Math.round(cap.ac.sampleRate);
-    add(true, 'موتور صدای مرورگر ساخته شد', faDigits(rate) + ' هرتز');
+    srcRate = Math.round(cap.ac.sampleRate || 48000);
+    add(true, 'موتور صدای مرورگر ساخته شد', faDigits(srcRate) + ' هرتز ← تبدیل به ۱۶۰۰۰ هرتز');
     try { cap.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } }); }
     catch (e) { throw voiceErr(e && (e.name === 'NotAllowedError' || e.name === 'SecurityError') ? 'denied' : 'nomic', e && e.message); }
     add(true, 'اجازهٔ میکروفن داده شد', '');
     if (!(await voiceStartAudio(cap.ac))) throw voiceErr('noaudio');
+    srcRate = Math.round(cap.ac.sampleRate || srcRate);
     cap.src = cap.ac.createMediaStreamSource(cap.stream);
     cap.proc = cap.ac.createScriptProcessor(4096, 1, 1);
     cap.mute = cap.ac.createGain(); cap.mute.gain.value = 0;
     let lastPaint = 0;
     cap.proc.onaudioprocess = (e) => {
-      const d = e.inputBuffer.getChannelData(0);
-      const c = new Float32Array(d.length); c.set(d);
-      chunks.push(c);
+      const c16 = voiceDownsample16k(e.inputBuffer.getChannelData(0), srcRate);
+      chunks16k.push(c16);
       let sum = 0;
-      for (let i = 0; i < c.length; i++) sum += c[i] * c[i];
-      const rms = Math.sqrt(sum / c.length);
-      T.peak = Math.max(T.peak, rms); T.level = Math.min(1, rms * 9);
+      for (let i = 0; i < c16.length; i++) sum += c16[i] * c16[i];
+      const rms = c16.length ? Math.sqrt(sum / c16.length) : 0;
+      T.peak = Math.max(T.peak, rms); T.level = Math.min(1, rms * 9.5);
       const now = Date.now();
       if (now - lastPaint > 70) { lastPaint = now; const b = document.getElementById('voice-settings'); if (b) b.style.setProperty('--lvl', T.level.toFixed(2)); }
     };
     cap.src.connect(cap.proc); cap.proc.connect(cap.mute); cap.mute.connect(cap.ac.destination);
     T.phase = 'record'; voicePaint(true);
     await new Promise((r) => setTimeout(r, 4500));
-    const secs = chunks.length * 4096 / rate;
+    let totalSamples = 0;
+    chunks16k.forEach((c) => { totalSamples += c.length; });
+    const secs = totalSamples / 16000;
     voiceRelCapture(cap);
-    add(chunks.length > 0, 'صدا به برنامه می‌رسد', chunks.length ? faDigits(chunks.length) + ' قطعه ≈ ' + voiceDec(secs) + ' ثانیه' : 'هیچ صدایی نرسید؛ میکروفن را با برنامهٔ دیگری امتحان کنید');
-    add(T.peak > 0.02, T.peak > 0.02 ? 'صدای شما شنیده شد' : 'صدای شما خیلی ضعیف بود', 'بیشترین بلندی: ' + faDigits(Math.round(Math.min(1, T.peak * 3) * 100)) + '٪' + (T.peak > 0.02 ? '' : ' — نزدیک‌تر و بلندتر بگویید'));
+    add(chunks16k.length > 0, 'صدا دریافت و استانداردسازی شد', chunks16k.length ? voiceDec(secs) + ' ثانیه · ۱۶ کیلوهرتز' : 'هیچ صدایی نرسید');
+    add(T.peak > 0.015, T.peak > 0.015 ? 'بلندی صدا مناسب است' : 'صدای شما ضعیف بود', 'بیشترین بلندی: ' + faDigits(Math.round(Math.min(1, T.peak * 3) * 100)) + '٪');
+
+    // Check online Cloud AI if reachable & configured
+    await voiceCloudCheck(true);
+    if (VOICE.cloud.available && typeof navigator !== 'undefined' && navigator.onLine !== false) {
+      T.phase = 'cloud'; voicePaint(true);
+      const tCloud0 = Date.now();
+      try {
+        const wav = voiceEncodeWav(chunks16k.concat([voiceSilence16k(250)]), 16000);
+        const res = await fetch('/api/voice/transcribe', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ audioBase64: voiceArrayBufToBase64(wav), mimeType: 'audio/wav', hints: { expect: 'free' } })
+        });
+        const data = await res.json().catch(() => ({}));
+        const cms = Date.now() - tCloud0;
+        const cText = String(data && data.text ? data.text : '').trim();
+        add(res.ok && !!cText, res.ok ? (cText ? 'تشخیص هوش مصنوعی آنلاین' : 'هوش مصنوعی صدایی تشخیص نداد') : 'خطای هوش مصنوعی آنلاین', (cText || data.message || ('HTTP ' + res.status)) + ' · ' + voiceDec(cms / 1000) + ' ثانیه');
+      } catch (e) {
+        add(false, 'تست هوش مصنوعی آنلاین ناموفق بود', String(e && e.message || e));
+      }
+    } else {
+      add(null, 'هوش مصنوعی آنلاین فعال نیست', 'کلید Gemini روی سرور تنظیم نشده یا اینترنت قطع است');
+    }
+
+    // Check Offline Vosk pipeline
     if (!env.wasm || !env.worker) { add(false, 'موتور آفلاین اجرا نمی‌شود', VOICE_MSG.nowasm); return; }
     if (!VOICE.pack.known) await voicePackCheck();
     if (!VOICE.pack.installed) { add(null, 'تشخیص آفلاین آزموده نشد', 'اول بستهٔ صدا را دانلود کنید'); return; }
     T.phase = 'load'; voicePaint(true);
     const wasReady = VOICE.ready;
     await voiceLoad();
-    add(true, wasReady ? 'مدل صدا از قبل آماده بود' : 'مدل صدا بارگذاری شد', wasReady ? '' : voiceDec(VOICE.loadMs / 1000) + ' ثانیه · حافظه ' + mb(VOICE.heap) + ' مگابایت');
+    add(true, wasReady ? 'مدل آفلاین آماده بود' : 'مدل آفلاین بارگذاری شد', wasReady ? '' : voiceDec(VOICE.loadMs / 1000) + ' ثانیه · حافظه ' + mb(VOICE.heap) + ' مگابایت');
     T.phase = 'decode'; voicePaint(true);
     const id = 'test-' + Date.now();
     VOICE.testRec = { id, msgs: [] };
-    VOICE.worker.postMessage({ cmd: 'rec', id, rate, words: true });
+    VOICE.worker.postMessage({ cmd: 'rec', id, rate: 16000, alts: 4, words: true });
     await voiceWait('rec', (m) => m.id === id, 30000);
     const t0 = Date.now();
-    chunks.forEach((c) => { const cc = c.slice(); VOICE.worker.postMessage({ cmd: 'audio', id, data: cc.buffer }, [cc.buffer]); });
+    chunks16k.forEach((c) => { const cc = c.slice(); VOICE.worker.postMessage({ cmd: 'audio', id, data: cc.buffer }, [cc.buffer]); });
+    const sil = voiceSilence16k(400);
+    VOICE.worker.postMessage({ cmd: 'audio', id, data: sil.buffer }, [sil.buffer]);
     VOICE.worker.postMessage({ cmd: 'final', id });
     await voiceWait('final', (m) => m.id === id, 90000);
     const ms = Date.now() - t0;
-    const heard = VOICE.testRec.msgs.filter((m) => m.ev === 'result' || m.ev === 'final').map((m) => voiceClean(m.result && m.result.text)).filter(Boolean).join(' ');
+    const rawHeard = VOICE.testRec.msgs.filter((m) => m.ev === 'result' || m.ev === 'final').map((m) => {
+      const alts = voiceResultAlts(m.result);
+      return alts.length ? alts[0].text : '';
+    }).filter(Boolean).join(' ');
+    const repaired = typeof nluRepairVoice === 'function' ? nluRepairVoice(rawHeard, typeof assistCtx === 'function' ? assistCtx() : null) : rawHeard;
     VOICE.worker.postMessage({ cmd: 'free', id });
     VOICE.testRec = null;
-    T.text = heard;
-    add(!!heard, heard ? 'این را شنیدم' : 'چیزی تشخیص داده نشد', heard || 'با صدای واضح‌تر و نزدیک‌تر دوباره امتحان کنید');
-    add(ms < secs * 1000 * 1.5, 'سرعت تشخیص', voiceDec(ms / 1000) + ' ثانیه برای ' + voiceDec(secs) + ' ثانیه صدا');
+    T.text = repaired;
+    add(!!repaired, repaired ? 'تشخیص آفلاین' : 'در حالت آفلاین تشخیص داده نشد', (repaired || 'با صدای واضح‌تر و نزدیک‌تر دوباره امتحان کنید') + ' · ' + voiceDec(ms / 1000) + ' ثانیه');
     voiceRelease();
   } catch (e) {
     add(false, e && e.message ? e.message : 'آزمایش ناموفق بود', e && e.detail ? String(e.detail) : '');

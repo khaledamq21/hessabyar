@@ -1453,19 +1453,162 @@ function nluSuggest(text, n) {
   return out.slice(0, n || 3);
 }
 // Words the offline recogniser should listen for at this moment of the conversation
-const NLU_VOCAB_NUMBERS = 'صفر یک دو سه چهار پنج شش هفت هشت نه ده یازده دوازده سیزده چهارده پانزده شانزده هفده هجده نوزده بیست سی چهل پنجاه شصت هفتاد هشتاد نود صد یکصد دویست سیصد چهارصد پانصد ششصد هفتصد هشتصد نهصد هزار میلیون میلیارد و نیم تومان ریال تومن';
+const NLU_VOCAB_NUMBERS = 'صفر یک یه دو سه چهار چار پنج شش شیش هفت هشت نه ده یازده دوازده سیزده چهارده پانزده پونزده شانزده شونزده هفده هجده نوزده بیست سی چهل پنجاه شصت هفتاد هشتاد نود صد یکصد دویست سیصد چهارصد چارصد پانصد پونصد ششصد شیشصد هفتصد هشتصد نهصد هزار میلیون ملیون میلیارد ملیارد و نیم تومان ریال تومن تومنی تومانی';
+const NLU_VOCAB_FREE = 'از به برای بابت با روی توی در رو را تا هر کدوم دونه عدد جفت بسته گرفتم دادم خریدم فروختم پرداخت دریافت واریز برداشت انتقال منتقل کردم شد زدم فرستادم فروش سود سپرده بانک وام قسط نقد نقدی نسیه اعتباری چکی قیمت خرید تمام شده امروز دیروز پریروز فردا هفته ماه پیش قبل سال موجودی کارت مانده حساب گزارش بدهکار بدهکاره بدهکارم طلبکار طلبکاره تسویه صاف پاک حذف ویرایش تغییر مبلغ مبلغش تاریخش یادداشت دسته ثبت کن تایید لغو انصراف بیخیال بله نه خیر آره چقدر خرج چند آخرین تراکنش تراکنش ها صندوق این کی بهم کجا بیشتر بقیه متفرقه خودم بدون طرف حساب دوباره همین';
+
 function nluVocab(kind, ctx) {
   ctx = ctx || {};
-  const uniq = (arr) => arr.filter((w, i) => w && arr.indexOf(w) === i);
+  const uniq = (arr) => {
+    const seen = {};
+    const out = [];
+    for (let i = 0; i < arr.length; i++) {
+      const w = arr[i];
+      if (w && !seen[w]) { seen[w] = 1; out.push(w); }
+    }
+    return out;
+  };
+  const splitWords = (s) => nluNorm(s || '').split(/\s+/).filter(Boolean);
   switch (kind) {
-    case 'amount': case 'cost': return NLU_VOCAB_NUMBERS.split(' ').concat(['نه', 'لغو', 'انصراف']);
+    case 'amount': case 'cost': return uniq(NLU_VOCAB_NUMBERS.split(' ').concat(['نه', 'لغو', 'انصراف']));
     case 'yesno': return ['بله', 'بلی', 'آره', 'اره', 'نه', 'نخیر', 'خیر', 'باشه', 'درسته', 'درست', 'تایید', 'ثبت', 'کن', 'لغو', 'انصراف', 'بیخیال', 'اوکی', 'حتما', 'ثبت کن', 'تایید کن'];
     case 'paid': return ['نقد', 'نقدی', 'نسیه', 'اعتباری', 'قسطی', 'بعدا', 'چکی', 'بله', 'نه'];
     case 'party': {
       const names = [];
-      (ctx.parties || []).forEach((p) => nluNorm(p.name).split(/\s+/).forEach((w) => names.push(w)));
-      return uniq(names.concat(['بدون', 'طرف', 'حساب', 'متفرقه', 'خودم', 'آقای', 'خانم', 'نه']));
+      (ctx.parties || []).concat(ctx.others || []).forEach((p) => splitWords(p.name).forEach((w) => names.push(w)));
+      return uniq(names.concat(['بدون', 'طرف', 'حساب', 'متفرقه', 'خودم', 'آقای', 'خانم', 'شرکت', 'فروشگاه', 'نه', 'لغو']));
+    }
+    case 'free': {
+      const words = NLU_VOCAB_NUMBERS.split(' ').concat(NLU_VOCAB_FREE.split(' '));
+      (ctx.parties || []).concat(ctx.others || []).forEach((p) => splitWords(p.name).forEach((w) => words.push(w)));
+      (ctx.cards || []).forEach((c) => {
+        splitWords(c.bank).forEach((w) => words.push(w));
+        splitWords(c.short).forEach((w) => words.push(w));
+      });
+      if (typeof CAT_LIST !== 'undefined' && Array.isArray(CAT_LIST)) {
+        CAT_LIST.forEach((c) => splitWords(c).forEach((w) => words.push(w)));
+      }
+      if (typeof JMONTHS !== 'undefined' && Array.isArray(JMONTHS)) {
+        JMONTHS.forEach((m) => splitWords(m).forEach((w) => words.push(w)));
+      }
+      ['شنبه', 'یکشنبه', 'دوشنبه', 'سه‌شنبه', 'سهشنبه', 'چهارشنبه', 'پنجشنبه', 'جمعه'].forEach((d) => words.push(d));
+      words.push('[unk]');
+      return uniq(words);
     }
     default: return null;
   }
+}
+
+// Common phonetic misrecognitions by lightweight offline Persian ASR (Safari 15 safe, no lookbehind)
+const NLU_VOICE_FIXES = [
+  [/پایان\s+سد/g, 'پانصد'],
+  [/پان\s+سد/g, 'پانصد'],
+  [/پون\s+سد/g, 'پانصد'],
+  [/بانصد/g, 'پانصد'],
+  [/پانز\s+ده/g, 'پانزده'],
+  [/شانز\s+ده/g, 'شانزده'],
+  [/دی\s+روز/g, 'دیروز'],
+  [/پری\s+روز/g, 'پریروز'],
+  [/ام\s+روز/g, 'امروز'],
+  [/بده\s+کار(ه|م)?/g, 'بدهکار$1'],
+  [/طلب\s+کار(ه|م)?/g, 'طلبکار$1'],
+  [/می\s+لیون/g, 'میلیون'],
+  [/ملیون/g, 'میلیون'],
+  [/ملین/g, 'میلیون'],
+  [/میلیوم/g, 'میلیون'],
+  [/ملیارد/g, 'میلیارد'],
+  [/هیزار/g, 'هزار'],
+  [/هذار/g, 'هزار'],
+  [/واریس/g, 'واریز'],
+  [/برداش(?![ت])/g, 'برداشت'],
+  [/بر\s+داشت/g, 'برداشت'],
+  [/تصفیه/g, 'تسویه'],
+  [/حزف/g, 'حذف'],
+  [/نسیع|نصیه/g, 'نسیه'],
+  [/طومان|تمن/g, 'تومان'],
+  [/هزارتومن|هزارتومان/g, 'هزار تومان']
+];
+
+function nluRepairVoice(text, ctx) {
+  let s = nluNorm(text || '');
+  if (!s) return '';
+  for (let i = 0; i < NLU_VOICE_FIXES.length; i++) {
+    s = s.replace(NLU_VOICE_FIXES[i][0], NLU_VOICE_FIXES[i][1]);
+  }
+  s = s.replace(/\s+/g, ' ').trim();
+  if (!ctx || !s) return s;
+
+  // Recover slightly misheard party/card names from the user's known ledger list
+  const known = [];
+  (ctx.parties || []).forEach((p) => { if (p && p.name && !p.internal) known.push({ name: p.name, fold: nluFold(p.name) }); });
+  (ctx.cards || []).forEach((c) => {
+    if (c && c.bank) known.push({ name: c.bank, fold: nluFold(c.bank) });
+    if (c && c.short && c.short.length >= 2) known.push({ name: c.short, fold: nluFold(c.short) });
+  });
+  if (!known.length) return s;
+
+  const toks = s.split(' ');
+  const skipWords = {};
+  NLU_VOCAB_NUMBERS.split(' ').concat(['از', 'به', 'برای', 'بابت', 'با', 'روی', 'در', 'رو', 'را', 'گرفتم', 'دادم', 'خریدم', 'فروختم', 'واریز', 'برداشت', 'انتقال', 'فروش', 'سود', 'نقد', 'نقدی', 'نسیه', 'امروز', 'دیروز', 'پریروز', 'ثبت', 'کن', 'لغو', 'بله', 'نه']).forEach((w) => { skipWords[nluFold(w)] = 1; });
+
+  // Try 2-word then 1-word spans for phonetic recovery (>= 0.78 similarity, min length 3)
+  for (let i = 0; i < toks.length; i++) {
+    if (skipWords[nluFold(toks[i])]) continue;
+    let bestHit = null;
+    for (let span = 2; span >= 1; span--) {
+      if (i + span > toks.length) continue;
+      const phrase = toks.slice(i, i + span).join(' ');
+      const pf = nluFold(phrase);
+      if (pf.length < 3) continue;
+      if (span === 2 && skipWords[nluFold(toks[i + 1])]) continue;
+      for (let k = 0; k < known.length; k++) {
+        const kn = known[k];
+        if (!kn.fold || kn.fold.length < 3) continue;
+        if (pf === kn.fold) { bestHit = { span, name: kn.name, sim: 1 }; break; }
+        const sim = nluSim(pf, kn.fold);
+        if (sim >= 0.78 && (!bestHit || sim > bestHit.sim)) bestHit = { span, name: kn.name, sim };
+      }
+      if (bestHit) {
+        toks.splice(i, bestHit.span, bestHit.name);
+        break;
+      }
+    }
+  }
+  return toks.join(' ').replace(/\s+/g, ' ').trim();
+}
+
+function nluVoiceScore(rawText, info, ctx) {
+  const repaired = nluRepairVoice(rawText, ctx);
+  if (!repaired) return { text: '', score: -10, valid: false, exactParty: false };
+  let score = 0;
+  let valid = false;
+  let exactParty = false;
+  try {
+    if (info && info.expect) {
+      const ans = nluAnswer(repaired, info.expect, ctx);
+      if (ans) {
+        valid = true;
+        score += 2.2;
+        if (info.expect === 'party' && ans.party && !ans.party.weak) {
+          score += 1.4;
+          exactParty = true;
+        }
+        if (info.expect === 'amount' && ans.amount && !ans.amount.ambiguous) score += 0.6;
+      }
+    } else {
+      const p = nluParse(repaired, ctx);
+      if (p.intent && p.intent !== 'unknown') { valid = true; score += 1.2; }
+      if (p.complete) score += 1.5;
+      if (p.rec) {
+        if (p.rec.amount && p.rec.amount.value > 0) score += 0.9;
+        if (p.rec.party && p.rec.party.id != null) {
+          score += p.rec.party.weak ? 0.35 : 0.85;
+          if (!p.rec.party.weak) exactParty = true;
+        }
+        if (p.rec.card && p.rec.card.id != null) score += 0.4;
+        if (p.rec.type) score += 0.35;
+      }
+      if (p.many && p.many.length > 1) score += 0.5;
+    }
+  } catch (e) { /* keep heuristic score */ }
+  return { text: repaired, score, valid, exactParty };
 }

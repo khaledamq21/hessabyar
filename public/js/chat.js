@@ -174,7 +174,11 @@ function chatMsgHtml(m) {
 function chatHeadHtml() {
   const S = state.smart;
   const v = S.voice || {};
-  const sub = S.typing ? 'در حال نوشتن…' : v.state === 'listening' ? (v.engine === 'online' ? 'در حال شنیدن… (آنلاین)' : 'در حال شنیدن…') : v.state === 'preparing' ? 'آماده‌سازی صدا…' : v.state === 'processing' ? 'در حال تشخیص…' : 'دستیار هوشمند · روی همین گوشی';
+  const sub = S.typing ? 'در حال نوشتن…'
+    : v.state === 'listening' ? (v.engine === 'cloud' ? 'در حال شنیدن… (هوش مصنوعی)' : v.engine === 'sr' ? 'در حال شنیدن… (آنلاین)' : 'در حال شنیدن…')
+    : v.state === 'preparing' ? 'آماده‌سازی صدا…'
+    : v.state === 'processing' ? (v.engine === 'cloud' ? 'در حال پردازش با هوش مصنوعی…' : 'در حال تشخیص…')
+    : 'دستیار هوشمند · روی همین گوشی';
   return `${backBtn()}
     <span class="chat-av">${icon('spark', 18)}</span>
     <span class="chat-ti"><b>دستیار دفتر</b><small>${esc(sub)}</small></span>
@@ -216,7 +220,7 @@ function renderSmart() {
     <div class="chat-compose" id="chat-compose">
       <button class="cc-btn" data-action="chat" data-act="paste" aria-label="چسباندن پیامک">${icon('paste', 19)}</button>
       <textarea id="chat-input" class="autogrow" rows="1" data-field="smart.input" aria-label="پیام" placeholder="${esc(chatPlaceholder())}" enterkeyhint="send" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">${esc(S.input)}</textarea>
-      <button class="cc-btn" id="chat-mic" data-action="chat" data-act="mic" aria-label="گفتن با صدا">${icon('mic', 19)}</button>
+      <button class="cc-btn${typeof voiceMicStopMode === 'function' && voiceMicStopMode() === 'hold' ? ' hold-mode' : ''}" id="chat-mic" data-action="chat" data-act="mic" aria-label="گفتن با صدا">${icon('mic', 19)}</button>
       <button class="cc-send" data-action="chat" data-act="send" aria-label="ارسال">${icon('send', 19)}</button>
     </div>
   </div>`;
@@ -396,12 +400,14 @@ let _vvBound = false, _lastKb = false;
 function chatViewportSync() {
   const root = document.documentElement;
   const vv = window.visualViewport;
-  if (typeof state !== 'undefined' && state && state.route === 'smart' && state.authScreen === 'app' && vv) {
+  const inSmart = typeof state !== 'undefined' && state && state.route === 'smart' && state.authScreen === 'app';
+  const hasOverlay = !!document.querySelector('#overlays .overlay:not(.leaving)');
+  if (vv && (inSmart || hasOverlay)) {
     root.style.setProperty('--vvh', Math.round(vv.height) + 'px');
     root.style.setProperty('--vvt', Math.round(vv.offsetTop) + 'px');
     const kb = window.innerHeight - vv.height > 120;
     root.classList.toggle('kb-open', kb);
-    if (kb !== _lastKb) requestAnimationFrame(chatScrollBottom);
+    if (inSmart && kb !== _lastKb) requestAnimationFrame(chatScrollBottom);
     _lastKb = kb;
   } else {
     root.style.removeProperty('--vvh'); root.style.removeProperty('--vvt'); root.classList.remove('kb-open');
@@ -417,10 +423,22 @@ function chatBind() {
   }
   window.addEventListener('orientationchange', () => setTimeout(chatViewportSync, 300));
   document.addEventListener('focusin', (e) => {
-    if (e.target && e.target.id === 'chat-input') [0, 120, 320, 650].forEach((ms) => setTimeout(() => { chatViewportSync(); window.scrollTo(0, 0); }, ms));
+    const t = e.target;
+    if (!t) return;
+    if (t.id === 'chat-input') {
+      [0, 120, 320, 650].forEach((ms) => setTimeout(() => { chatViewportSync(); window.scrollTo(0, 0); }, ms));
+    } else if (t.closest && t.closest('.sheet, #content') && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) {
+      [80, 320].forEach((ms) => setTimeout(() => {
+        chatViewportSync();
+        try { t.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); } catch (err) { /* ignore */ }
+      }, ms));
+    }
   });
   document.addEventListener('focusout', (e) => {
-    if (e.target && e.target.id === 'chat-input') [0, 220, 520].forEach((ms) => setTimeout(chatViewportSync, ms));
+    const t = e.target;
+    if (t && (t.id === 'chat-input' || (t.closest && t.closest('.sheet')))) {
+      [0, 220, 520].forEach((ms) => setTimeout(chatViewportSync, ms));
+    }
   });
   // buttons around the composer and on the cards must not steal focus while typing
   const keep = (e) => {

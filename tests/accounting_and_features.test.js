@@ -20,10 +20,16 @@ const ctx = vm.createContext({
   Map,
   Set,
   Intl,
+  URL,
+  btoa,
   navigator: {},
   document: {
+    baseURI: 'http://localhost:3000/',
     documentElement: { setAttribute() {} },
-    addEventListener() {}
+    addEventListener() {},
+    getElementById() { return null; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; }
   },
   window: { addEventListener() {} }
 });
@@ -320,4 +326,259 @@ test('9. SMS batch card switch preserves edits and batch party creation avoids d
   const peopleCount = vm.runInContext("state.people.filter((p) => !p.internal).length", ctx);
   assert.equal(peopleCount, 1, 'Duplicate party creation with same name must reuse existing party');
 });
+
+test('10. Voice phonetic repair, free-sentence grammar vocab, and N-best scoring', () => {
+  const voiceCtx = {
+    today: { jy: 1403, jm: 9, jd: 10 },
+    currency: 'تومان',
+    parties: [
+      { id: 'p1', name: 'بهرام رحیمی', internal: false },
+      { id: 'p2', name: 'کافه ترنج', internal: false }
+    ],
+    others: [],
+    cards: [{ id: 'c1', bank: 'بانک سامان', short: 'سامان' }]
+  };
+
+  // Phonetic & ASR scale repair + party name recovery
+  const repaired = ctx.nluRepairVoice('پایان سد هزار طومان از برهام رحیمی گرفتم با سمان', voiceCtx);
+  assert.ok(repaired.includes('پانصد'), 'Should repair پایان سد -> پانصد: ' + repaired);
+  assert.ok(repaired.includes('تومان'), 'Should repair طومان -> تومان: ' + repaired);
+  assert.ok(repaired.includes('بهرام رحیمی'), 'Should recover party name بهرام رحیمی: ' + repaired);
+
+  // Free grammar vocabulary includes party words, card words, and financial verbs
+  const vocab = ctx.nluVocab('free', voiceCtx);
+  assert.ok(vocab.includes('بهرام'));
+  assert.ok(vocab.includes('ترنج'));
+  assert.ok(vocab.includes('سامان'));
+  assert.ok(vocab.includes('میلیون'));
+  assert.ok(vocab.includes('فروختم'));
+
+  // Semantic scoring prefers valid structured transaction over noise
+  const goodScore = ctx.nluVoiceScore('پانصد هزار تومان از بهرام رحیمی گرفتم', { kind: 'free', expect: null }, voiceCtx);
+  const weakScore = ctx.nluVoiceScore('یک سلام بر هوا', { kind: 'free', expect: null }, voiceCtx);
+  assert.ok(goodScore.score > weakScore.score, 'Valid transaction hypothesis must outscore non-transaction');
+});
+
+test('11. Voice 16 kHz anti-aliased downsampler and WAV encoder', () => {
+  loadScript('public/js/voice.js');
+  // 48 kHz -> 16 kHz (3:1 ratio) with DC offset +0.4
+  const srcLen = 4800; // 100 ms @ 48 kHz
+  const src = new Float32Array(srcLen);
+  for (let i = 0; i < srcLen; i++) {
+    src[i] = 0.4 + 0.25 * Math.sin((2 * Math.PI * 440 * i) / 48000);
+  }
+  const out = ctx.voiceDownsample16k(src, 48000);
+  assert.equal(out.length, 1600, '100ms at 16 kHz must be 1600 samples');
+  let sum = 0;
+  for (let i = 0; i < out.length; i++) sum += out[i];
+  const mean = sum / out.length;
+  assert.ok(Math.abs(mean) < 0.02, 'DC offset should be removed, got mean ' + mean);
+
+  // Encode WAV header verification
+  const wavBuf = ctx.voiceEncodeWav([out], 16000);
+  const view = new DataView(wavBuf);
+  const riff = String.fromCharCode(view.getUint8(0), view.getUint8(1), view.getUint8(2), view.getUint8(3));
+  const wave = String.fromCharCode(view.getUint8(8), view.getUint8(9), view.getUint8(10), view.getUint8(11));
+  assert.equal(riff, 'RIFF');
+  assert.equal(wave, 'WAVE');
+  assert.equal(view.getUint16(22, true), 1, 'Mono channel');
+  assert.equal(view.getUint32(24, true), 16000, '16000 Hz sample rate');
+  assert.equal(view.getUint16(34, true), 16, '16-bit PCM');
+  assert.equal(wavBuf.byteLength, 44 + 1600 * 2);
+});
+
+test('12. Voice Vosk alternatives parsing and dual-recognizer N-best selection', () => {
+  vm.runInContext(`
+    state = {
+      currency: 'تومان',
+      activeAccId: 'c1',
+      accounts: [{ id: 'c1', bank: 'بانک سامان', short: 'سامان', opening: 0, balance: 0, archived: false }],
+      people: [
+        { id: 0, name: 'خودم / متفرقه', internal: true, opening: 0, balance: 0 },
+        { id: 'p1', name: 'علی رضایی', role: 'مشتری', opening: 0, balance: 0, accountId: 'c1' }
+      ],
+      txs: [],
+      hints: cleanHints(null),
+      smart: { msgs: [], undo: [], flow: null, ask: null }
+    };
+  `, ctx);
+
+  const alts = ctx.voiceResultAlts({
+    alternatives: [
+      { confidence: 120, text: 'پانصد هزار سلام', result: [{ conf: 0.7 }] },
+      { confidence: 118, text: 'پانصد هزار تومان از علی رضایی گرفتم', result: [{ conf: 0.88 }] }
+    ]
+  });
+  assert.equal(alts.length, 2);
+  assert.equal(alts[1].text, 'پانصد هزار تومان از علی رضایی گرفتم');
+
+  const sess = vm.runInContext(`({
+    ctxInfo: { kind: 'free', expect: null, recs: [{ grammar: ['پانصد', 'هزار', 'تومان', '[unk]'] }, { grammar: null }] },
+    recs: [
+      {
+        segments: [[{ raw: 'پانصد هزار [unk]', text: 'پانصد هزار', unk: true, conf: 0.62, rank: 0 }]],
+        texts: ['پانصد هزار [unk]'],
+        confs: [0.62]
+      },
+      {
+        segments: [[
+          { raw: 'پانصد هزار سلام', text: 'پانصد هزار سلام', unk: false, conf: 0.7, rank: 0 },
+          { raw: 'پانصد هزار تومان از علی رضایی گرفتم', text: 'پانصد هزار تومان از علی رضایی گرفتم', unk: false, conf: 0.88, rank: 1 }
+        ]],
+        texts: ['پانصد هزار سلام'],
+        confs: [0.7]
+      }
+    ]
+  })`, ctx);
+  const picked = ctx.voicePickText(sess);
+  assert.equal(picked.text, 'پانصد هزار تومان از علی رضایی گرفتم');
+});
+
+test('13. SMS batch extracts category string (not [object Object])', () => {
+  vm.runInContext(`
+    state = {
+      currency: 'تومان',
+      activeAccId: 'acc1',
+      accounts: [{ id: 'acc1', bank: 'بانک ملت', smsUnit: 'ریال', opening: 0, balance: 0, archived: false }],
+      people: [{ id: 0, name: 'خودم / متفرقه', internal: true, opening: 0, balance: 0 }],
+      txs: [],
+      smsSeen: [],
+      hints: cleanHints(null),
+      sheet: emptySheet(jToday()),
+      smsBatch: { open: false, items: [], extraOpen: false, extraText: '' }
+    };
+  `, ctx);
+
+  const d = ctx.smsToDraft('بانک ملت\nبرداشت خرید سوپرمارکت 250,000 ریال\n1403/09/05 12:00', 'acc1').draft;
+  const item = ctx.smsBuildBatchItem(d, 0);
+  assert.equal(typeof item.category, 'string', 'Category must be string, never object');
+  assert.equal(item.category, 'خوراک و سوپرمارکت');
+});
+
+test('14. settleParty switches to counterparty card and buildTx/openEditSheet/removeTxById preserve autoFor integrity', () => {
+  loadScript('public/js/assistant.js');
+  loadScript('public/js/views.js');
+  vm.runInContext(`
+    _lastToast = '';
+    state = {
+      currency: 'تومان',
+      activeAccId: 'acc1',
+      homeSlide: 0,
+      accounts: [
+        { id: 'acc1', bank: 'بانک ملت', opening: 5000000, balance: 5000000, archived: false },
+        { id: 'acc2', bank: 'بانک سامان', opening: 1000000, balance: 1000000, archived: false }
+      ],
+      people: [
+        { id: 0, name: 'خودم / متفرقه', internal: true, opening: 0, balance: 0 },
+        { id: 'p2', name: 'زهرا امیری', role: 'مشتری', opening: 300000, balance: 300000, internal: false, archived: false, accountId: 'acc2' }
+      ],
+      txs: [],
+      route: 'home',
+      navStack: [],
+      tx: { filter: 'همه', q: '', partyFilter: null, sort: 'date', filterSheet: false, limit: 60 },
+      peopleUi: { q: '', status: 'همه', role: 'همه', sort: 'recent', archived: false, filterSheet: false },
+      sheet: emptySheet(jToday()),
+      detail: { open: false, id: null, confirmDelete: false },
+      statement: { open: false, personId: null },
+      hints: cleanHints(null),
+      smart: chatDefaults()
+    };
+    function render() {}
+    function save() {}
+    recalc();
+  `, ctx);
+
+  ctx.settleParty('p2');
+  assert.equal(vm.runInContext('state.activeAccId', ctx), 'acc2');
+  assert.equal(vm.runInContext('state.sheet.accountId', ctx), 'acc2');
+  assert.equal(vm.runInContext('state.sheet.personId', ctx), 'p2');
+  assert.equal(vm.runInContext('state.sheet.type', ctx), 'واریز');
+
+  // Record a cash sale on acc2 for p2, then test openEditSheet on its autoFor receipt and removeTxUndoable/undoDelete
+  vm.runInContext(`
+    const built = buildTx({ type: 'فروش', amount: 500000, costPrice: 300000, paid: true, personId: 'p2', accountId: 'acc2', jy: 1403, jm: 9, jd: 10, note: '' });
+    commitTx(built.tx, null);
+  `, ctx);
+  const receiptId = vm.runInContext("state.txs.find((x) => x.autoFor).id", ctx);
+  const saleId = vm.runInContext("state.txs.find((x) => x.type === 'فروش').id", ctx);
+
+  // Editing autoFor receipt opens parent sale
+  ctx.openEditSheet(receiptId);
+  assert.equal(vm.runInContext('state.sheet.editingId', ctx), saleId);
+
+  // Removing autoFor receipt flips parent sale to paid: false, keeping balances consistent; undo restores paid: true
+  ctx.removeTxUndoable(receiptId);
+  assert.equal(vm.runInContext("state.txs.find((x) => x.id === '" + saleId + "').paid", ctx), false);
+  assert.equal(vm.runInContext("state.accounts.find((a) => a.id === 'acc2').balance", ctx), 1000000 - 300000);
+  assert.equal(vm.runInContext("state.people.find((p) => p.id === 'p2').balance", ctx), 300000 + 500000);
+
+  ctx.undoDelete();
+  assert.equal(vm.runInContext("state.txs.find((x) => x.id === '" + saleId + "').paid", ctx), true);
+  assert.equal(vm.runInContext("state.accounts.find((a) => a.id === 'acc2').balance", ctx), 1000000 + 200000);
+  assert.equal(vm.runInContext("state.people.find((p) => p.id === 'p2').balance", ctx), 300000);
+});
+
+test('15. savePerson and makeParty prevent duplicate parties, applyBooks resets stale route state', () => {
+  vm.runInContext(`
+    _lastToast = '';
+    state = {
+      currency: 'تومان',
+      activeAccId: 'acc1',
+      homeSlide: 0,
+      accounts: [{ id: 'acc1', bank: 'بانک ملت', opening: 0, balance: 0, archived: false }],
+      people: [
+        { id: 0, name: 'خودم / متفرقه', internal: true, opening: 0, balance: 0 },
+        { id: 'p1', name: 'علی‌رضا حسینی', role: 'مشتری', opening: 0, balance: 0, internal: false, archived: false, accountId: 'acc1' }
+      ],
+      txs: [],
+      route: 'person',
+      currentPersonId: 'p1',
+      currentAccountId: 'acc1',
+      navStack: [],
+      personSheet: { open: true, editingId: null, name: 'علي رضا حسيني', role: 'مشتری', opening: '', dir: 'they' },
+      tx: { filter: 'همه', q: '', partyFilter: 'p1', sort: 'date', filterSheet: false, limit: 60 },
+      peopleUi: { q: '', status: 'همه', role: 'همه', sort: 'recent', archived: false, filterSheet: false },
+      detail: { open: true, id: 'x', confirmDelete: true },
+      statement: { open: true, personId: 'p1' },
+      hints: cleanHints(null),
+      smart: chatDefaults(),
+      rev: 0
+    };
+    function render() {}
+    function save() {}
+    function fail(msg) { state._lastFail = msg; }
+  `, ctx);
+
+  ctx.savePerson();
+  assert.ok(vm.runInContext('state._lastFail', ctx), 'Duplicate normalized name should fail savePerson');
+  assert.equal(vm.runInContext("state.people.filter((p) => !p.internal).length", ctx), 1);
+
+  const reused = ctx.makeParty('علی رضا حسینی', 'مشتری', 'acc1');
+  assert.equal(reused.id, 'p1');
+  assert.equal(vm.runInContext("state.people.filter((p) => !p.internal).length", ctx), 1);
+
+  ctx.applyBooks({
+    accounts: [{ id: 'newAcc', bank: 'بانک تجارت', opening: 1000, brand: '#000', kind: 'جاری', pan: '', iban: '' }],
+    people: [],
+    txs: []
+  });
+  assert.equal(vm.runInContext('state.activeAccId', ctx), 'newAcc');
+  assert.equal(vm.runInContext('state.currentPersonId', ctx), null);
+  assert.equal(vm.runInContext('state.detail.open', ctx), false);
+  assert.equal(vm.runInContext('state.tx.partyFilter', ctx), null);
+});
+
+test('16. Safari 15 syntax compatibility check across all public/js/*.js', () => {
+  const jsDir = 'public/js';
+  const files = fs.readdirSync(jsDir).filter((f) => f.endsWith('.js'));
+  assert.ok(files.length >= 10);
+  for (const file of files) {
+    const raw = fs.readFileSync(jsDir + '/' + file, 'utf8');
+    const src = raw.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|\s)\/\/.*$/gm, '');
+    assert.ok(!/\(\?<[=!]/.test(src), file + ' must not contain regex lookbehind (unsupported in Safari < 16.4)');
+    assert.ok(!/\.replaceAll\s*\(/.test(src), file + ' must not use .replaceAll()');
+    assert.ok(!/[\w\])]\s*\.at\s*\(/.test(src), file + ' must not use .at()');
+  }
+});
+
 

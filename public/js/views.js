@@ -45,7 +45,8 @@ function iconSvg(name) {
     send: '<path d="M20 12H6"></path><path d="M11 6l-6 6 6 6"></path>',
     history: '<path d="M4 12a8 8 0 1 0 2.4-5.7L4 8.7"></path><path d="M4 4v4.7h4.7"></path><path d="M12 8v4.3l3 1.8"></path>',
     arrowBack: '<path d="M5 12h14"></path><path d="M13 6l6 6-6 6"></path>',
-    filter: '<path d="M4 6h16M7 12h10M10 18h4"></path>'
+    filter: '<path d="M4 6h16M7 12h10M10 18h4"></path>',
+    edit: '<path d="M12 20h9"></path><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"></path>'
   };
   return M[name] || '';
 }
@@ -57,7 +58,7 @@ function backBtn() {
   return `<button class="back-btn" data-action="back" aria-label="بازگشت">${icon('arrowBack', 18)}</button>`;
 }
 function tipBtn(text) {
-  return `<button class="tip-btn" type="button" data-action="showTip" data-tip="${esc(text)}" aria-label="راهنما">؟</button>`;
+  return '';
 }
 
 /* ============================== render: home ============================== */
@@ -108,7 +109,7 @@ function renderHome() {
   let out = '<div class="screen">';
   out += `<div class="row-between" style="margin:4px 2px 18px">
     <button style="display:flex;align-items:center;gap:12px;text-align:right;min-width:0" data-action="goProfile">
-      <span style="flex:0 0 auto;width:46px;height:46px;border-radius:16px;background:${u.avatarColor};display:flex;align-items:center;justify-content:center;font-size:16px;font-weight:800;color:#fff;box-shadow:0 6px 16px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.3)">${esc(initials(u.name) || '؟')}</span>
+      <span style="flex:0 0 auto;width:46px;height:46px;border-radius:16px;background:${u.avatarColor};display:flex;align-items:center;justify-content:center;font-size:16px;font-weight:800;color:#fff;box-shadow:0 6px 16px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.3)">${initials(u.name) ? esc(initials(u.name)) : icon('user', 20)}</span>
       <span style="min-width:0;display:flex;flex-direction:column;gap:3px">
         <span style="font-size:12.5px;line-height:16px;font-weight:500;color:var(--mut)">${greeting}</span>
         <span style="font-size:18px;line-height:24px;font-weight:800;letter-spacing:-.3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(u.name)}</span>
@@ -146,7 +147,7 @@ function renderHome() {
         <div style="text-align:center;margin:16px 0 4px">
           <div style="font-size:11px;font-weight:500;color:rgba(255,255,255,.78);letter-spacing:.2px">موجودی</div>
           <div style="display:flex;align-items:baseline;justify-content:center;gap:7px;margin-top:2px">
-            <span style="font-size:33px;font-weight:900;line-height:42px;letter-spacing:-.8px;font-variant-numeric:tabular-nums;text-shadow:0 2px 12px rgba(0,0,0,.18)">${a.balance < 0 ? '−' : ''}<span data-count="bal-${a.id}" data-val="${Math.abs(a.balance)}" data-intro="1">${fmt(a.balance)}</span></span>
+            <span style="font-size:clamp(25px, 8.2vw, 33px);font-weight:900;line-height:1.28;letter-spacing:-.8px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere;text-shadow:0 2px 12px rgba(0,0,0,.18)">${a.balance < 0 ? '−' : ''}<span data-count="bal-${a.id}" data-val="${Math.abs(a.balance)}" data-intro="1">${fmt(a.balance)}</span></span>
             <span style="font-size:13px;font-weight:600;color:rgba(255,255,255,.88)">${esc(cur())}</span>
           </div>
         </div>
@@ -321,7 +322,7 @@ function renderAccounts() {
   const live = liveAccounts();
   const activeId = activeAccId();
   let out = '<div class="screen">';
-  out += `<div style="display:flex;align-items:center;gap:10px;margin:6px 0 4px">${backBtn()}<div style="font-size:22px;font-weight:700">حساب‌ها و کارت‌ها</div>${tipBtn('هر کارت دفتر و مانده جداگانهٔ خودش را دارد.')}</div>`;
+  out += `<div style="display:flex;align-items:center;gap:10px;margin:6px 0 4px">${backBtn()}<div style="font-size:22px;font-weight:700">حساب‌ها و کارت‌ها</div></div>`;
   out += '<div style="display:flex;flex-direction:column;gap:12px;margin-top:20px">';
   live.forEach((a) => {
     const n = state.txs.filter((t) => t.accountId === a.id).length;
@@ -456,35 +457,61 @@ function renderInternalPersonDetail(p) {
   const netCol = net > 0 ? 'var(--pos)' : net < 0 ? 'var(--neg)' : 'var(--ink)';
   const persOut = mine.filter((t) => t.type === 'برداشت' && (t.scope || guessScope(t.type, t.category)) === 'شخصی').reduce((n, t) => n + t.amount, 0);
   const bizOut = mine.filter((t) => t.type === 'برداشت' && (t.scope || guessScope(t.type, t.category)) === 'کاری').reduce((n, t) => n + t.amount, 0);
+  const sorted = txChrono(mine).reverse();
+  const lastTx = sorted.length ? sorted[0] : null;
+  const lastDate = lastTx ? shortDate(lastTx.jy, lastTx.jm, lastTx.jd) : '';
 
   let out = '<div class="screen">';
-  out += `<div style="display:flex;align-items:center;gap:11px;margin:6px 0 20px">${backBtn()}
-    <span style="width:40px;height:40px;border-radius:999px;background:var(--chip);display:flex;align-items:center;justify-content:center;color:var(--pri);flex:0 0 auto">${icon('user', 18)}</span>
-    <span style="flex:1 1 auto;min-width:0"><span style="display:block;font-size:16px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(p.name)}</span><span style="display:block;font-size:11px;color:var(--mut);margin-top:2px">تراکنش‌های شخصی و متفرقه · ${esc(accName)}</span></span>
-    <button class="chip on" data-action="openSheet" data-type="برداشت">${icon('plus', 13)} ثبت</button>
+  out += `<div class="party-nav">
+    <div class="party-nav-start">${backBtn()}
+      <span class="party-nav-crumb">${acc ? `<span class="sw" style="background:${acc.brand}"></span>` : ''}${esc(accName)}</span>
+    </div>
+    <div class="party-nav-end">
+      ${mine.length ? `<button class="icon-btn" data-action="shareStatement" data-id="${p.id}" title="صورت‌حساب" aria-label="صورت‌حساب">${icon('share', 17)}</button>` : ''}
+      <button class="party-edit-btn on" data-action="openSheet" data-type="برداشت">${icon('plus', 14)}<span>ثبت</span></button>
+    </div>
   </div>`;
 
-  out += `<div class="plain-card" style="padding:20px;text-align:center">
-    <div class="subtle">خالص گردش در ${esc(accName)}</div>
-    <div class="balance-hero"><b style="color:${netCol}">${net > 0 ? '+' : net < 0 ? '−' : ''}${fmt(net)}</b><span class="subtle">${esc(cur())}</span></div>
-    <div style="display:flex;gap:10px;margin-top:18px">
-      <div style="flex:1 1 0;border-radius:16px;background:var(--chip);padding:10px 12px"><div class="subtle">دریافتی و سود</div><div style="font-size:14px;font-weight:600;color:var(--pos);margin-top:3px">+${fmt(inSum)}</div></div>
-      <div style="flex:1 1 0;border-radius:16px;background:var(--chip);padding:10px 12px"><div class="subtle">پرداخت و هزینه</div><div style="font-size:14px;font-weight:600;color:var(--neg);margin-top:3px">−${fmt(outSum)}</div></div>
-    </div>`;
-  if (persOut || bizOut) {
-    out += `<div style="display:flex;align-items:center;gap:8px;margin-top:8px;border-radius:16px;background:var(--chip);border:1px solid var(--line);padding:10px 12px;font-size:12px">
-      <span class="subtle" style="flex:1 1 auto;text-align:right">هزینهٔ شخصی: <b style="color:var(--ink)">${fmt(persOut)}</b></span>
-      <span class="subtle" style="flex:1 1 auto;text-align:left">هزینهٔ کاری: <b style="color:var(--ink)">${fmt(bizOut)}</b></span>
-    </div>`;
-  }
-  out += '</div>';
-
-  out += `<div class="row-between" style="margin:24px 4px 10px">
-    <span style="font-size:13px;font-weight:600;color:var(--mut)">ریز تراکنش‌ها (${faDigits(mine.length)})</span>
-    ${mine.length ? `<button class="chip" data-action="shareStatement" data-id="${p.id}">${icon('share', 13)} صورت‌حساب</button>` : ''}
+  out += `<div class="party-hero is-internal">
+    <div class="party-id">
+      <span class="party-av">${icon('user', 22)}</span>
+      <span class="party-meta">
+        <span class="party-name">${esc(p.name)}</span>
+        <span class="party-sub">
+          <span>حساب داخلی و متفرقه</span>
+          <span class="dot">·</span>
+          <span>${faDigits(mine.length)} تراکنش</span>
+          ${lastDate ? `<span class="dot">·</span><span>آخرین: ${esc(lastDate)}</span>` : ''}
+        </span>
+      </span>
+    </div>
+    <div class="party-pos">
+      <div class="party-pos-head">
+        <span class="party-status">خالص گردش در ${esc(accName)}</span>
+      </div>
+      <div class="party-pos-val">
+        <b style="color:${netCol}">${net > 0 ? '+' : net < 0 ? '−' : ''}${fmt(net)}</b>
+        <span class="cur">${esc(cur())}</span>
+      </div>
+    </div>
+    <div class="party-kpis">
+      <div class="kpi"><span class="kl">دریافتی و سود</span><b class="kv" style="color:var(--pos)">+${fmt(inSum)}</b></div>
+      <div class="kpi"><span class="kl">پرداخت و هزینه</span><b class="kv" style="color:var(--neg)">−${fmt(outSum)}</b></div>
+      ${(persOut || bizOut) ? `<div class="kpi"><span class="kl">هزینهٔ شخصی</span><b class="kv">${fmt(persOut)}</b></div>
+      <div class="kpi"><span class="kl">هزینهٔ کاری</span><b class="kv">${fmt(bizOut)}</b></div>` : ''}
+    </div>
   </div>`;
 
-  const sorted = txChrono(mine).reverse();
+  out += `<div class="party-quick two">
+    <button class="pq-btn" data-action="openSheet" data-type="واریز">${icon('deposit', 16)}<span>ثبت دریافتی</span></button>
+    <button class="pq-btn" data-action="openSheet" data-type="برداشت">${icon('withdraw', 16)}<span>ثبت هزینه</span></button>
+  </div>`;
+
+  out += `<div class="row-between" style="margin:22px 4px 10px">
+    <span style="font-size:13px;font-weight:700;color:var(--mut)">ریز تراکنش‌ها (${faDigits(mine.length)})</span>
+    ${mine.length ? `<button class="chip sm" data-action="shareStatement" data-id="${p.id}">${icon('share', 13)} صورت‌حساب</button>` : ''}
+  </div>`;
+
   if (sorted.length) {
     out += '<div style="display:flex;flex-direction:column;gap:8px">';
     sorted.forEach((t) => {
@@ -510,60 +537,90 @@ function renderInternalPersonDetail(p) {
 function renderPersonDetail() {
   const p = state.people.find((x) => x.id === state.currentPersonId);
   if (!p) {
-    return `<div class="screen"><div style="display:flex;align-items:center;gap:10px;margin:6px 0 18px">${backBtn()}<div style="font-size:18px;font-weight:700">طرف حساب یافت نشد</div></div>
+    return `<div class="screen"><div class="party-nav"><div class="party-nav-start">${backBtn()}<span style="font-size:17px;font-weight:700">طرف حساب یافت نشد</span></div></div>
       <div class="empty-box"><div class="t">این طرف حساب حذف شده یا در دسترس نیست</div></div></div>${renderNav()}`;
   }
   if (p.internal) return renderInternalPersonDetail(p);
-  let out = '<div class="screen">';
-  out += `<div style="display:flex;align-items:center;gap:11px;margin:6px 0 20px">${backBtn()}
-    <span style="width:40px;height:40px;border-radius:999px;background:var(--chip);display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:600;color:var(--pri)">${esc(initials(p.name))}</span>
-    <span style="flex:1 1 auto;min-width:0"><span style="display:block;font-size:16px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(p.name)}</span><span style="display:block;font-size:11px;color:var(--mut);margin-top:2px">${esc(p.role)}</span></span>
-    <button class="chip" data-action="editPerson" data-id="${p.id}">ویرایش</button>
-  </div>`;
-  const stateText = p.balance === 0 ? 'تسویه است' : (p.balance > 0 ? 'به من بدهکار' : 'از من طلبکار');
-  // Debtor = Red (--neg), Creditor = Green (--pos)
-  const color = p.balance === 0 ? 'var(--mut)' : (p.balance > 0 ? 'var(--neg)' : 'var(--pos)');
-  out += `<div class="plain-card" style="padding:20px;text-align:center">
-    <div class="subtle">${stateText}</div>
-    <div class="balance-hero"><b style="color:${color}">${fmt(p.balance)}</b><span class="subtle">${esc(cur())}</span></div>`;
-  if (p.balance === 0) out += `<div style="display:flex;justify-content:center;margin-top:10px"><span class="pill" style="background:rgba(74,225,131,.14);color:var(--pos);border:1px solid rgba(74,225,131,.3)">${icon('check', 12)} حساب تسویه است</span></div>`;
 
+  const acc = p.accountId ? state.accounts.find((a) => a.id === p.accountId) : null;
+  const accAttr = acc ? ` data-account="${esc(acc.id)}"` : '';
   const mine = state.txs.filter((t) => t.personId === p.id);
+  const order = new Map(state.txs.map((t, i) => [t.id, i]));
+  const sorted = mine.slice().sort((a, b) => (dateKeyOf(a) - dateKeyOf(b)) || (a.autoFor === b.id ? 1 : b.autoFor === a.id ? -1 : 0) || ((a.at || 0) - (b.at || 0)) || (order.get(b.id) - order.get(a.id)));
+  const lastTx = sorted.length ? sorted[sorted.length - 1] : null;
+  const lastDate = lastTx ? shortDate(lastTx.jy, lastTx.jm, lastTx.jd) : '';
+
+  const isDebtor = p.balance > 0;
+  const isCreditor = p.balance < 0;
+  const statusCls = p.balance === 0 ? 'is-settled' : (isDebtor ? 'is-debtor' : 'is-creditor');
+  // Debtor = Red (--neg), Creditor = Green (--pos)
+  const color = p.balance === 0 ? 'var(--pos)' : (isDebtor ? 'var(--neg)' : 'var(--pos)');
+  const statusIcon = p.balance === 0 ? 'check' : (isDebtor ? 'withdraw' : 'deposit');
+  const stateText = p.balance === 0 ? 'حساب تسویه است' : (isDebtor ? 'به من بدهکار است' : 'از من طلبکار است');
+  const init = initials(p.name);
+
   const sales = mine.filter((t) => t.type === 'فروش');
+  const pRows = profitBook().rows.filter((r) => r.t.personId === p.id);
+  const pRealized = pRows.reduce((n, r) => n + r.realized, 0);
+  const pPending = pRows.reduce((n, r) => n + r.pending, 0);
+  const profitById = new Map(pRows.map((r) => [r.t.id, r]));
+
+  let out = '<div class="screen">';
+  out += `<div class="party-nav">
+    <div class="party-nav-start">${backBtn()}
+      <span class="party-nav-crumb">${acc ? `<span class="sw" style="background:${acc.brand}"></span>${esc(acc.bank)}` : 'پرونده طرف حساب'}</span>
+    </div>
+    <div class="party-nav-end">
+      <button class="icon-btn" data-action="shareStatement" data-id="${p.id}" title="صورت‌حساب" aria-label="صورت‌حساب">${icon('share', 17)}</button>
+      <button class="party-edit-btn" data-action="editPerson" data-id="${p.id}">${icon('edit', 14)}<span>ویرایش</span></button>
+    </div>
+  </div>`;
+
+  out += `<div class="party-hero ${statusCls}">
+    <div class="party-id">
+      <span class="party-av">${init ? esc(init) : icon('user', 22)}</span>
+      <span class="party-meta">
+        <span class="party-name">${esc(p.name)}</span>
+        <span class="party-sub">
+          <span class="role">${esc(p.role)}</span>
+          <span class="dot">·</span>
+          <span>${faDigits(mine.length)} تراکنش</span>
+          ${lastDate ? `<span class="dot">·</span><span>آخرین: ${esc(lastDate)}</span>` : ''}
+          ${p.archived ? `<span class="dot">·</span><span style="color:var(--neg)">بایگانی</span>` : ''}
+        </span>
+      </span>
+    </div>
+    <div class="party-pos">
+      <div class="party-pos-head">
+        <span class="party-status" style="color:${color}">${icon(statusIcon, 14)}<span>${stateText}</span></span>
+        ${p.opening ? `<span class="party-opening-hint">مانده اولیه: ${fmt(Math.abs(p.opening))}</span>` : ''}
+      </div>
+      <div class="party-pos-val">
+        <b style="color:${p.balance === 0 ? 'var(--ink)' : color}">${fmt(p.balance)}</b>
+        <span class="cur">${esc(cur())}</span>
+      </div>
+    </div>`;
+
   if (sales.length) {
     const salesSum = sales.reduce((n, t) => n + t.amount, 0);
     const costSum = sales.reduce((n, t) => n + (t.costPrice || 0), 0);
     const collected = mine.filter((t) => t.type === 'واریز').reduce((n, t) => n + t.amount, 0);
-    out += `<div style="display:flex;gap:10px;margin-top:18px">
-      <div style="flex:1 1 0;border-radius:16px;background:var(--chip);padding:10px 12px"><div class="subtle">جمع فروش به او</div><div style="font-size:14px;font-weight:600;margin-top:3px">${fmt(salesSum)}</div></div>
-      <div style="flex:1 1 0;border-radius:16px;background:var(--chip);padding:10px 12px"><div class="subtle">قیمت خرید کالاهایش</div><div style="font-size:14px;font-weight:600;color:var(--neg);margin-top:3px">${fmt(costSum)}</div></div>
-    </div>
-    <div style="display:flex;align-items:center;gap:8px;margin-top:8px;border-radius:16px;background:var(--chip);border:1px solid var(--line);padding:11px 12px">
-      <span class="subtle" style="flex:1 1 auto">وصول‌شده از او</span><span style="font-size:13px;font-weight:700;color:var(--pos)">${fmt(collected)}</span>
+    out += `<div class="party-kpis">
+      <div class="kpi"><span class="kl">جمع فروش به او</span><b class="kv">${fmt(salesSum)}</b></div>
+      <div class="kpi"><span class="kl">قیمت خرید کالا</span><b class="kv" style="color:var(--neg)">${fmt(costSum)}</b></div>
+      <div class="kpi${pRows.length ? '' : ' span2'}"><span class="kl">وصول‌شده از او</span><b class="kv" style="color:var(--pos)">${fmt(collected)}</b></div>
+      ${pRows.length ? `<div class="kpi"><span class="kl">سود محقق‌شده</span><b class="kv" style="color:var(--pos)">${fmt(pRealized)}</b></div>` : ''}
     </div>`;
   } else {
     const deltas = mine.map((t) => partyDelta(t, state.people));
     const debtAdded = deltas.filter((d) => d > 0).reduce((a, b) => a + b, 0);
     const credAdded = deltas.filter((d) => d < 0).reduce((a, b) => a - b, 0);
-    out += `<div style="display:flex;gap:10px;margin-top:18px">
-      <div style="flex:1 1 0;border-radius:16px;background:var(--chip);padding:10px 12px"><div class="subtle">بدهکاری او</div><div style="font-size:14px;font-weight:600;color:var(--neg);margin-top:3px">${fmt(debtAdded)}</div></div>
-      <div style="flex:1 1 0;border-radius:16px;background:var(--chip);padding:10px 12px"><div class="subtle">پرداخت / طلب او</div><div style="font-size:14px;font-weight:600;color:var(--pos);margin-top:3px">${fmt(credAdded)}</div></div>
+    out += `<div class="party-kpis">
+      <div class="kpi"><span class="kl">بدهکاری ثبت‌شده</span><b class="kv" style="color:var(--neg)">${fmt(debtAdded)}</b></div>
+      <div class="kpi"><span class="kl">پرداخت / طلب او</span><b class="kv" style="color:var(--pos)">${fmt(credAdded)}</b></div>
     </div>`;
   }
   out += '</div>';
-
-  const pRows = profitBook().rows.filter((r) => r.t.personId === p.id);
-  const pRealized = pRows.reduce((n, r) => n + r.realized, 0);
-  const pPending = pRows.reduce((n, r) => n + r.pending, 0);
-  if (pRows.length) {
-    out += `<button class="plain-card profit-note" data-action="goProfit">
-      <span class="ic">٪</span>
-      <span style="flex:1 1 auto;min-width:0"><span style="display:block;font-size:13px;font-weight:700">سود از ${esc(p.name)}: <span style="color:var(--pos)">${fmt(pRealized)}</span></span>
-      <span style="display:block;font-size:11px;color:var(--mut);margin-top:3px">در صندوق سود${pPending ? ' · ' + fmt(pPending) + ' معلق' : ''}</span></span>
-      <span style="display:inline-flex;flex:0 0 auto;transform:scaleX(-1)">${icon('back', 14)}</span>
-    </button>`;
-  }
-  const profitById = new Map(pRows.map((r) => [r.t.id, r]));
 
   if (p.balance !== 0) {
     const owed = p.balance > 0;
@@ -572,14 +629,27 @@ function renderPersonDetail() {
     </button>`;
   }
 
-  out += `<div class="row-between" style="margin:24px 4px 10px"><span style="font-size:13px;font-weight:600;color:var(--mut)">گردش حساب</span>
-    <button class="chip" data-action="shareStatement" data-id="${p.id}">${icon('share', 13)} صورت‌حساب</button></div>`;
+  out += `<div class="party-quick">
+    <button class="pq-btn pos" data-action="openSheet" data-type="واریز"${accAttr}>${icon('deposit', 16)}<span>دریافت از او</span></button>
+    <button class="pq-btn neg" data-action="openSheet" data-type="برداشت"${accAttr}>${icon('withdraw', 16)}<span>پرداخت به او</span></button>
+    <button class="pq-btn pri" data-action="openSheet" data-type="فروش"${accAttr}>${icon('sale', 16)}<span>ثبت فروش</span></button>
+  </div>`;
+
+  if (pRows.length) {
+    out += `<button class="plain-card profit-note" data-action="goProfit">
+      <span class="ic">٪</span>
+      <span style="flex:1 1 auto;min-width:0"><span style="display:block;font-size:13px;font-weight:700">سود از ${esc(p.name)}: <span style="color:var(--pos)">${fmt(pRealized)}</span></span>
+      <span style="display:block;font-size:11px;color:var(--mut);margin-top:3px">در صندوق سود${pPending ? ' · ' + fmt(pPending) + ' معلق' : ''}</span></span>
+      <span style="display:inline-flex;flex:0 0 auto;transform:scaleX(-1)">${icon('back', 14)}</span>
+    </button>`;
+  }
+
+  out += `<div class="row-between" style="margin:22px 4px 10px"><span style="font-size:13px;font-weight:700;color:var(--mut)">گردش حساب (${faDigits(mine.length)})</span>
+    <button class="chip sm" data-action="shareStatement" data-id="${p.id}">${icon('share', 13)} صورت‌حساب</button></div>`;
   if (p.opening) {
     out += `<div style="display:flex;align-items:center;gap:10px;border-radius:20px;background:var(--chip);border:1px dashed var(--line);padding:12px 14px;margin-bottom:8px">
       <span class="subtle" style="flex:1 1 auto">مانده اولیه پیش از شروع دفتر</span><span style="font-size:13px;font-weight:600;color:${p.opening > 0 ? 'var(--neg)' : 'var(--pos)'}">${fmt(Math.abs(p.opening))}</span></div>`;
   }
-  const order = new Map(state.txs.map((t, i) => [t.id, i]));
-  const sorted = mine.slice().sort((a, b) => (dateKeyOf(a) - dateKeyOf(b)) || (a.autoFor === b.id ? 1 : b.autoFor === a.id ? -1 : 0) || ((a.at || 0) - (b.at || 0)) || (order.get(b.id) - order.get(a.id)));
   let run = p.opening || 0;
   const ledger = sorted.map((t) => {
     const d = partyDelta(t, state.people);
@@ -629,7 +699,7 @@ function renderSettings() {
   out += '<h1 class="title">تنظیمات</h1>';
 
   out += `<button class="settings-hero" data-action="goProfile">
-    <span class="settings-av" style="background:${u.avatarColor}">${esc(initials(u.name) || '؟')}</span>
+    <span class="settings-av" style="background:${u.avatarColor}">${initials(u.name) ? esc(initials(u.name)) : icon('user', 18)}</span>
     <span class="meta">
       <span class="name">${esc(u.name)}</span>
       <span class="sub"><bdi dir="ltr">${esc(u.mobile)}</bdi>${u.business ? `<span class="biz">${esc(u.business)}</span>` : ''}</span>
@@ -682,7 +752,7 @@ function renderSettings() {
     <div class="s-row col">
       <div class="s-row-top">
         <span class="s-ic pri">${icon('spark', 18)}</span>
-        <span class="s-main"><span class="t1">معنای «۵۰ تومن» در دستیار ${tipBtn('وقتی مبلغی را با «تومن» و بدون «هزار» یا «میلیون» می‌گویید، این مقیاس اعمال می‌شود.')}</span></span>
+        <span class="s-main"><span class="t1">معنای «۵۰ تومن» در دستیار</span></span>
       </div>
       <div class="seg s-seg4" data-seg="slang">
         <button class="${sl === null ? 'on' : ''}" data-action="slangSet" data-value="">بپرس</button>
@@ -718,7 +788,7 @@ function renderSettings() {
     </label>
     <button class="s-row" data-action="toggleSettingsSnaps">
       <span class="s-ic blu">${icon('history', 18)}</span>
-      <span class="s-main"><span class="t1">نسخه‌های خودکار دستگاه ${tipBtn('تا ۵ نسخهٔ خودکار روزانه روی همین دستگاه نگهداری می‌شود.')}</span></span>
+      <span class="s-main"><span class="t1">نسخه‌های خودکار دستگاه</span></span>
       <span class="s-end"><span class="s-badge">${snaps.length ? faDigits(snaps.length) + ' نسخه' : 'خالی'}</span><span class="s-chev${snapsOpen ? ' open' : ''}">${icon('back', 14)}</span></span>
     </button>`;
   if (snapsOpen) {
@@ -728,7 +798,7 @@ function renderSettings() {
         const armed = state.settingsUi.snapArmed === sn.at;
         out += `<div class="s-row">
           <span class="s-main"><span class="t1">${snapWhen(sn.at)}</span><span class="t2">${esc(SNAP_REASON[sn.reason] || '')} · ${faDigits(sn.n)} تراکنش</span></span>
-          <button class="chip sm${armed ? ' on' : ''}" style="${armed ? 'background:var(--settle-neg);border-color:var(--settle-neg);color:#fff' : ''}" data-action="restoreSnapshot" data-at="${sn.at}">${armed ? 'تأیید؟' : 'بازگردانی'}</button>
+          <button class="chip sm${armed ? ' on' : ''}" style="${armed ? 'background:var(--settle-neg);border-color:var(--settle-neg);color:#fff' : ''}" data-action="restoreSnapshot" data-at="${sn.at}">${armed ? 'تأیید بازگردانی' : 'بازگردانی'}</button>
         </div>`;
       });
     } else {
@@ -811,8 +881,8 @@ function renderReport() {
   const netDelta = r.net - pr.net;
   out += `<div class="section-label">سود و زیان کسب‌وکار</div>
   <div class="plain-card" style="overflow:hidden">
-    <div style="display:flex;align-items:center;gap:10px;padding:13px 16px;border-bottom:1px solid var(--line)"><span style="flex:1 1 auto;font-size:13px;display:flex;align-items:center;gap:6px">سود ناخالص فروش و سپرده ${tipBtn('فقط سود وصول‌شده محاسبه می‌شود و با وصول نسیه‌ها افزایش می‌یابد.')}</span><span style="font-size:13px;font-weight:700;color:var(--pos)">${fmt(r.gross)}</span></div>
-    <div style="display:flex;align-items:center;gap:10px;padding:13px 16px;border-bottom:1px solid var(--line)"><span style="flex:1 1 auto;font-size:13px;color:var(--mut);display:flex;align-items:center;gap:6px">بهای کالای فروخته‌شده ${tipBtn('این مبلغ در محاسبهٔ سود ناخالص لحاظ شده است.')}</span><span style="font-size:13px;font-weight:600;color:var(--mut)">${fmt(r.goods)}</span></div>
+    <div style="display:flex;align-items:center;gap:10px;padding:13px 16px;border-bottom:1px solid var(--line)"><span style="flex:1 1 auto;font-size:13px;display:flex;align-items:center;gap:6px">سود ناخالص فروش و سپرده</span><span style="font-size:13px;font-weight:700;color:var(--pos)">${fmt(r.gross)}</span></div>
+    <div style="display:flex;align-items:center;gap:10px;padding:13px 16px;border-bottom:1px solid var(--line)"><span style="flex:1 1 auto;font-size:13px;color:var(--mut);display:flex;align-items:center;gap:6px">بهای کالای فروخته‌شده</span><span style="font-size:13px;font-weight:600;color:var(--mut)">${fmt(r.goods)}</span></div>
     <div style="display:flex;align-items:center;gap:10px;padding:13px 16px;border-bottom:1px solid var(--line)"><span style="flex:1 1 auto;font-size:13px">هزینه‌های کاری</span><span style="font-size:13px;font-weight:700;color:var(--neg)">${fmt(r.biz)}</span></div>
     ${r.bizLoan ? `<div style="display:flex;align-items:center;gap:10px;padding:13px 16px;border-bottom:1px solid var(--line)"><span style="flex:1 1 auto;font-size:13px">هزینهٔ مالی وام</span><span style="font-size:13px;font-weight:700;color:var(--neg)">${fmt(r.bizLoan)}</span></div>` : ''}
     <div style="display:flex;align-items:center;gap:10px;padding:15px 16px;background:var(--chip)"><span style="flex:1 1 auto;min-width:0;font-size:13px;font-weight:700">سود خالص کاری
@@ -822,7 +892,7 @@ function renderReport() {
 
   const persDelta = (r.personal + r.personalLoan) - (pr.personal + pr.personalLoan);
   out += `<div class="plain-card" style="display:flex;align-items:center;gap:11px;padding:14px 15px;margin-top:10px">
-    <span style="flex:1 1 auto;min-width:0"><span style="display:flex;align-items:center;gap:6px;font-size:13px;font-weight:600">هزینه‌های شخصی من ${tipBtn('جدا از سود و زیان کسب‌وکار محاسبه می‌شود.')}</span>${r.personalLoan ? `<span style="display:block;font-size:11px;color:var(--mut);margin-top:2px">شامل ${fmt(r.personalLoan)} سود وام</span>` : ''}</span>
+    <span style="flex:1 1 auto;min-width:0"><span style="display:flex;align-items:center;gap:6px;font-size:13px;font-weight:600">هزینه‌های شخصی من</span>${r.personalLoan ? `<span style="display:block;font-size:11px;color:var(--mut);margin-top:2px">شامل ${fmt(r.personalLoan)} سود وام</span>` : ''}</span>
     <span style="flex:0 0 auto;text-align:left"><span style="display:block;font-size:14px;font-weight:700;color:var(--neg)">${fmt(r.personal + r.personalLoan)}</span>
     <span style="display:block;font-size:10px;margin-top:2px;color:var(--mut)">${persDelta === 0 ? 'مثل ماه قبل' : (persDelta > 0 ? '▲ ' : '▼ ') + fmt(Math.abs(persDelta)) + ' نسبت به ' + JMONTHS[pm.jm - 1]}</span></span>
   </div>`;
@@ -864,12 +934,12 @@ function renderProfit() {
   const pb = profitBook();
   let out = '<div class="screen">';
   out += `<div style="display:flex;align-items:center;gap:11px;margin:6px 0 16px">${backBtn()}
-    <span style="font-size:18px;font-weight:700">صندوق سود</span>${tipBtn('جدا از موجودی حساب‌ها محاسبه می‌شود.')}</div>`;
+    <span style="font-size:18px;font-weight:700">صندوق سود</span></div>`;
 
   out += `<div class="plain-card" style="position:relative;overflow:hidden;padding:22px 20px;text-align:center">
     <span style="position:absolute;inset:-50% -20% auto -20%;height:200px;background:radial-gradient(60% 70% at 50% 0%, rgba(74,225,131,.20), transparent 70%);pointer-events:none"></span>
     <div style="position:relative;font-size:12px;color:var(--mut)">مانده سود — قابل برداشت</div>
-    <div style="position:relative;display:flex;align-items:baseline;justify-content:center;gap:6px;margin-top:8px"><span style="font-size:32px;font-weight:700;color:${pb.remaining >= 0 ? 'var(--pos)' : 'var(--neg)'}">${pb.remaining < 0 ? '−' : ''}<span data-count="pot" data-val="${Math.abs(pb.remaining)}" data-intro="1">${fmt(pb.remaining)}</span></span><span class="subtle">${esc(cur())}</span></div>
+    <div style="position:relative;display:flex;align-items:baseline;justify-content:center;gap:6px;margin-top:8px"><span style="font-size:clamp(24px, 7.6vw, 32px);font-weight:700;overflow-wrap:anywhere;color:${pb.remaining >= 0 ? 'var(--pos)' : 'var(--neg)'}">${pb.remaining < 0 ? '−' : ''}<span data-count="pot" data-val="${Math.abs(pb.remaining)}" data-intro="1">${fmt(pb.remaining)}</span></span><span class="subtle">${esc(cur())}</span></div>
     ${pb.realized > 0 ? `<div style="position:relative;margin:14px auto 0;max-width:260px">
       <div style="height:6px;border-radius:999px;background:var(--chip);overflow:hidden"><div class="bar-x" data-once="pot-bar" style="height:100%;border-radius:999px;background:var(--pos);width:${clamp(Math.round((Math.max(pb.remaining, 0) / pb.realized) * 100), 0, 100)}%"></div></div>
       <div style="font-size:10.5px;color:var(--mut);margin-top:6px">${faDigits(clamp(Math.round((Math.max(pb.remaining, 0) / pb.realized) * 100), 0, 100))}٪ باقیمانده در صندوق</div></div>` : ''}
@@ -887,7 +957,7 @@ function renderProfit() {
   if (pb.pending > 0) {
     out += `<div class="plain-card" style="display:flex;align-items:center;gap:11px;padding:14px 15px;margin-top:12px">
       <span style="flex:0 0 auto;width:34px;height:34px;border-radius:12px;display:flex;align-items:center;justify-content:center;background:var(--chip);color:var(--pri)"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"></circle><path d="M12 7.5v5l3 1.8"></path></svg></span>
-      <span style="flex:1 1 auto;min-width:0;display:flex;align-items:center;gap:6px"><span style="font-size:13px;font-weight:600">سود معلق فروش نسیه</span>${tipBtn('به نسبت وصول بدهی مشتری محقق می‌شود.')}</span>
+      <span style="flex:1 1 auto;min-width:0;display:flex;align-items:center;gap:6px"><span style="font-size:13px;font-weight:600">سود معلق فروش نسیه</span></span>
       <span style="flex:0 0 auto;font-size:14px;font-weight:700;color:var(--pri)">${fmt(pb.pending)}</span>
     </div>`;
   }
@@ -1005,7 +1075,7 @@ function renderRecover() {
     </div>
     <button class="big-btn" style="margin-top:20px" data-action="recoverVerify">تأیید کد</button>`;
     out += `<div class="plain-card" style="margin-top:22px;padding:14px 15px">
-      <div style="display:flex;align-items:center;gap:6px;font-size:12.5px;font-weight:600">${hasCode ? 'کد بازیابی را ندارید؟' : 'کد بازیابی ساخته نشده'} ${tipBtn('داده‌ها محلی است؛ بدون رمز یا کد بازیابی تنها راه، پاک‌کردن دفتر یا بازگردانی فایل پشتیبان در تنظیمات است.')}</div>
+      <div style="display:flex;align-items:center;gap:6px;font-size:12.5px;font-weight:600">${hasCode ? 'کد بازیابی را ندارید؟' : 'کد بازیابی ساخته نشده'}</div>
       <button class="ghost-btn" style="margin-top:12px;color:var(--neg)" data-action="recoverWipe">${f.wipeArmed ? 'برای پاک‌کردن همه‌چیز دوباره بزنید' : 'پاک‌کردن همه‌چیز و شروع دوباره'}</button>
     </div>`;
   } else {
@@ -1030,22 +1100,22 @@ function renderProfilePage() {
   let out = '<div class="screen">';
   out += `<div style="display:flex;align-items:center;gap:10px;margin:6px 0 18px">${backBtn()}<div style="font-size:22px;font-weight:700">ویرایش پروفایل</div></div>`;
   out += `<div style="display:flex;flex-direction:column;align-items:center;gap:12px;margin-bottom:20px">
-    <span style="width:76px;height:76px;border-radius:999px;background:${f.avatarColor};display:flex;align-items:center;justify-content:center;font-size:24px;font-weight:700;color:#fff;box-shadow:0 8px 20px rgba(0,0,0,.28)">${esc(initials(f.name) || '؟')}</span>
+    <span style="width:76px;height:76px;border-radius:999px;background:${f.avatarColor};display:flex;align-items:center;justify-content:center;font-size:24px;font-weight:700;color:#fff;box-shadow:0 8px 20px rgba(0,0,0,.28)">${initials(f.name) ? esc(initials(f.name)) : icon('user', 30)}</span>
     <div style="display:flex;gap:8px">${BRANDS.map((b) => `<button style="width:30px;height:30px;border-radius:999px;background:${b};border:2px solid ${f.avatarColor === b ? 'var(--pri)' : 'transparent'}" data-action="pickAvatarColor" data-value="${encodeURIComponent(b)}"></button>`).join('')}</div>
   </div>`;
   out += '<div class="plain-card" style="overflow:hidden">';
-  out += `<div style="padding:11px 16px;border-bottom:1px solid var(--line)"><div style="font-size:10.5px;color:var(--mut)">نام و نام خانوادگی</div><input data-field="profileForm.name" value="${esc(f.name)}" style="width:100%;background:none;border:0;outline:none;color:var(--ink);font-size:15px;font-weight:500;padding:5px 0 2px;text-align:right"></div>`;
-  out += `<div style="padding:11px 16px;border-bottom:1px solid var(--line)"><div style="font-size:10.5px;color:var(--mut)">شمارهٔ موبایل</div><input data-field="profileForm.mobile" value="${esc(f.mobile)}" inputmode="tel" style="width:100%;background:none;border:0;outline:none;color:var(--ink);font-size:15px;font-weight:500;padding:5px 0 2px;text-align:right;direction:ltr"></div>`;
-  out += `<div style="padding:11px 16px;border-bottom:1px solid var(--line)"><div style="font-size:10.5px;color:var(--mut)">نام کسب‌وکار</div><input data-field="profileForm.business" value="${esc(f.business)}" placeholder="اختیاری" style="width:100%;background:none;border:0;outline:none;color:var(--ink);font-size:15px;font-weight:500;padding:5px 0 2px;text-align:right"></div>`;
-  out += `<div style="padding:11px 16px"><div style="font-size:10.5px;color:var(--mut)">ایمیل</div><input data-field="profileForm.email" value="${esc(f.email)}" inputmode="email" placeholder="you@example.com" style="width:100%;background:none;border:0;outline:none;color:var(--ink);font-size:15px;font-weight:500;padding:5px 0 2px;text-align:left;direction:ltr"></div>`;
+  out += `<div style="padding:11px 16px;border-bottom:1px solid var(--line)"><div style="font-size:10.5px;color:var(--mut)">نام و نام خانوادگی</div><input data-field="profileForm.name" value="${esc(f.name)}" style="width:100%;background:none;border:0;outline:none;color:var(--ink);font-size:16px;font-weight:500;padding:5px 0 2px;text-align:right"></div>`;
+  out += `<div style="padding:11px 16px;border-bottom:1px solid var(--line)"><div style="font-size:10.5px;color:var(--mut)">شمارهٔ موبایل</div><input data-field="profileForm.mobile" value="${esc(f.mobile)}" inputmode="tel" style="width:100%;background:none;border:0;outline:none;color:var(--ink);font-size:16px;font-weight:500;padding:5px 0 2px;text-align:right;direction:ltr"></div>`;
+  out += `<div style="padding:11px 16px;border-bottom:1px solid var(--line)"><div style="font-size:10.5px;color:var(--mut)">نام کسب‌وکار</div><input data-field="profileForm.business" value="${esc(f.business)}" placeholder="اختیاری" style="width:100%;background:none;border:0;outline:none;color:var(--ink);font-size:16px;font-weight:500;padding:5px 0 2px;text-align:right"></div>`;
+  out += `<div style="padding:11px 16px"><div style="font-size:10.5px;color:var(--mut)">ایمیل</div><input data-field="profileForm.email" value="${esc(f.email)}" inputmode="email" placeholder="you@example.com" style="width:100%;background:none;border:0;outline:none;color:var(--ink);font-size:16px;font-weight:500;padding:5px 0 2px;text-align:left;direction:ltr"></div>`;
   out += '</div>';
   out += `<div class="section-label">امنیت</div><div class="plain-card" style="overflow:hidden">
     <button class="list-row" style="border-radius:0" data-action="toggleProfilePw"><span class="glyph">${icon('lock', 16)}</span><span class="main"><span class="t1">تغییر رمز عبور</span></span><span class="s-chev">${icon('back', 14)}</span></button>`;
   if (f.pwOpen) {
     out += `<div class="pw-box" style="padding:0 16px 16px;display:flex;flex-direction:column;gap:9px">
-      <input data-field="profileForm.pwCur" type="password" value="${esc(f.pwCur)}" placeholder="رمز فعلی" style="width:100%;background:var(--chip);border:1px solid var(--line);border-radius:14px;outline:none;color:var(--ink);font-size:14px;padding:12px 14px;text-align:right">
-      <input data-field="profileForm.pwNew" type="password" value="${esc(f.pwNew)}" placeholder="رمز جدید" style="width:100%;background:var(--chip);border:1px solid var(--line);border-radius:14px;outline:none;color:var(--ink);font-size:14px;padding:12px 14px;text-align:right">
-      <input data-field="profileForm.pwNew2" type="password" value="${esc(f.pwNew2)}" placeholder="تکرار رمز جدید" style="width:100%;background:var(--chip);border:1px solid var(--line);border-radius:14px;outline:none;color:var(--ink);font-size:14px;padding:12px 14px;text-align:right">
+      <input data-field="profileForm.pwCur" type="password" value="${esc(f.pwCur)}" placeholder="رمز فعلی" style="width:100%;background:var(--chip);border:1px solid var(--line);border-radius:14px;outline:none;color:var(--ink);font-size:16px;padding:12px 14px;text-align:right">
+      <input data-field="profileForm.pwNew" type="password" value="${esc(f.pwNew)}" placeholder="رمز جدید" style="width:100%;background:var(--chip);border:1px solid var(--line);border-radius:14px;outline:none;color:var(--ink);font-size:16px;padding:12px 14px;text-align:right">
+      <input data-field="profileForm.pwNew2" type="password" value="${esc(f.pwNew2)}" placeholder="تکرار رمز جدید" style="width:100%;background:var(--chip);border:1px solid var(--line);border-radius:14px;outline:none;color:var(--ink);font-size:16px;padding:12px 14px;text-align:right">
     </div>`;
   }
   out += `<button class="list-row" style="border-radius:0;border-top:1px solid var(--line)" data-action="newRecoveryCode">

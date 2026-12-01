@@ -230,7 +230,8 @@ function buildTx(f) {
     jy: f.jy, jm: f.jm, jd: f.jd, note, noteAuto: !trimmedNote, title,
     category: f.type === 'برداشت' ? (f.category || '') : '',
     scope: f.scope || guessScope(f.type, f.category),
-    fromProfit: isDraw
+    fromProfit: isDraw,
+    ...(old && old.autoFor ? { autoFor: old.autoFor } : {})
   };
   return { tx, isSale, isLoan, isDraw, title, costVal, expVal };
 }
@@ -266,8 +267,10 @@ function submitTx() {
 }
 
 function openEditSheet(id) {
-  const t = state.txs.find((x) => x.id === id);
-  if (!t) return;
+  const raw = state.txs.find((x) => x.id === id);
+  if (!raw) return;
+  const parent = raw.autoFor ? state.txs.find((x) => x.id === raw.autoFor) : null;
+  const t = parent || raw;
   state.sheet = {
     open: true, editingId: t.id, type: t.type, amount: showAmt(t.amount),
     costPrice: showAmt(t.costPrice), expectedReturn: showAmt(t.expectedReturn),
@@ -290,14 +293,17 @@ function drawFromProfit() { openSheet('برداشت', null); state.sheet.fromPro
 function pickReportMonth(jy, jm) { state.reportMonth = { jy, jm }; render(); }
 function exportReportCsv() {
   const m = state.reportMonth;
-  const head = ['تاریخ', 'نوع', 'عنوان', 'دسته', 'شخصی یا کاری', 'طرف حساب', 'حساب', 'مبلغ', 'قیمت خرید', 'سود'];
+  const c = cur();
+  const scaleAmt = (n) => Math.round((n || 0) * CUR_FACTOR);
+  const head = ['تاریخ', 'نوع', 'عنوان', 'دسته', 'شخصی یا کاری', 'طرف حساب', 'حساب', 'مبلغ (' + c + ')', 'قیمت خرید (' + c + ')', 'سود (' + c + ')'];
   const rows = cardTxs().filter((t) => t.jy === m.jy && t.jm === m.jm).sort((a, b) => b.jd - a.jd).map((t) => {
     const acc = state.accounts.find((a) => a.id === t.accountId);
     const per = state.people.find((p) => p.id === t.personId);
+    const pr = profitOf(t);
     return [
       dateLabel(t.jy, t.jm, t.jd), t.type + (t.paid === false ? ' (نسیه)' : ''), t.title,
       t.category || '—', t.scope || guessScope(t.type, t.category),
-      per ? per.name : '—', acc ? acc.bank : '—', t.amount, t.costPrice || '', profitOf(t) || ''
+      per ? per.name : '—', acc ? acc.bank : '—', scaleAmt(t.amount), t.costPrice ? scaleAmt(t.costPrice) : '', pr ? scaleAmt(pr) : ''
     ];
   });
   const csv = '﻿' + [head, ...rows].map((r) => r.map((c) => '"' + String(c).replace(/"/g, '""') + '"').join(',')).join('\r\n');
@@ -328,13 +334,16 @@ function deleteDetailTx() {
   if (!state.detail.confirmDelete) { state.detail.confirmDelete = true; render(); return; }
   if (_deleting) return;
   const id = state.detail.id;
+  const targetTx = state.txs.find((x) => x.id === id);
+  const wasAutoReceipt = !!(targetTx && targetTx.autoFor);
   state.detail = { open: false, id: null, confirmDelete: false };
   render();
   const rows = document.querySelectorAll('#content .list-row[data-id="' + cssEscape(id) + '"], #content .list-row[data-id="' + cssEscape(id + '-r') + '"]');
   const finish = () => {
     _deleting = false;
     const hadAuto = removeTxUndoable(id);
-    toast(hadAuto ? 'فروش و وصول خودکارش حذف شد' : 'تراکنش حذف شد', 'ok', { label: 'برگرداندن', action: 'undoDelete' });
+    const msg = hadAuto ? 'فروش و وصول خودکارش حذف شد' : wasAutoReceipt ? 'وصول حذف شد — فروش به نسیه تبدیل شد' : 'تراکنش حذف شد';
+    toast(msg, 'ok', { label: 'برگرداندن', action: 'undoDelete' });
   };
   if (!rows.length || reducedMotion()) { finish(); return; }
   _deleting = true;
@@ -350,8 +359,12 @@ function removeTxUndoable(id) {
 }
 function undoDelete() {
   if (!_undoBuf || !_undoBuf.length) return;
-  const txs = state.txs.slice();
+  let txs = state.txs.slice();
   _undoBuf.slice().sort((a, b) => a.i - b.i).forEach((x) => { txs.splice(Math.min(x.i, txs.length), 0, x.t); });
+  const restoredParents = _undoBuf.filter((x) => x.t.autoFor).map((x) => x.t.autoFor);
+  if (restoredParents.length) {
+    txs = txs.map((t) => (restoredParents.indexOf(t.id) > -1 && t.type === 'فروش' ? { ...t, paid: true } : t));
+  }
   state.txs = txs;
   state.lastAddedId = (_undoBuf.find((x) => !x.t.autoFor) || _undoBuf[0]).t.id;
   _undoBuf = null;
@@ -453,12 +466,18 @@ function savePerson() {
   const s = state.personSheet;
   const name = (s.name || '').trim();
   if (!name) { fail('نام را وارد کنید', '.person-form'); return; }
+  const norm = (v) => (typeof normPeopleText === 'function' ? normPeopleText(v) : String(v || '').trim());
+  const existingObj = s.editingId ? state.people.find((p) => p.id === s.editingId) : null;
+  const accId = (existingObj && existingObj.accountId) || activeAccId();
+  const nName = norm(name);
+  const dup = state.people.some((p) => !p.internal && !p.archived && p.accountId === accId && p.id !== s.editingId && norm(p.name) === nName);
+  if (dup) { fail('طرف حسابی با این نام در این کارت وجود دارد', '.person-form'); return; }
   const opening = storeAmt(s.opening) * (s.dir === 'me' ? -1 : 1);
   if (s.editingId) {
     state.people = state.people.map((p) => (p.id === s.editingId ? { ...p, name, role: s.role, opening } : p));
     toast('طرف حساب به‌روزرسانی شد');
   } else {
-    state.people.push({ id: uid(), name, role: s.role, opening, internal: false, archived: false, accountId: activeAccId() });
+    state.people.push({ id: uid(), name, role: s.role, opening, internal: false, archived: false, accountId: accId });
     toast('«' + name + '» اضافه شد');
   }
   state.personSheet.open = false;
@@ -467,8 +486,10 @@ function savePerson() {
 function settleParty(id) {
   const p = state.people.find((x) => x.id === id);
   if (!p || p.internal || p.balance === 0) return;
+  const targetAccId = (p.accountId && state.accounts.some((a) => a.id === p.accountId)) ? p.accountId : activeAccId();
+  if (targetAccId && typeof setActiveCard === 'function' && setActiveCard(targetAccId)) recalc();
   const owed = p.balance > 0;
-  openSheet(owed ? 'واریز' : 'برداشت', null);
+  openSheet(owed ? 'واریز' : 'برداشت', targetAccId);
   state.sheet.personId = p.id;
   // the amount field holds the display currency (Rial shows the books' Toman × 10)
   state.sheet.amount = showAmt(Math.abs(p.balance));

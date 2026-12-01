@@ -276,7 +276,7 @@ function handleAction(action, el) {
     case 'goSlide': { const a = liveAccounts()[+el.dataset.idx]; if (a && setActiveCard(a.id)) { recalc(); render(); } break; }
     case 'copyPan': { const a = state.accounts.find((x) => x.id === id); if (a) copyText(a.pan.replace(/\s/g, ''), 'شماره کارت ' + a.bank + ' کپی شد'); break; }
     case 'copyIban': { const a = state.accounts.find((x) => x.id === id); if (a) copyText(a.iban.replace(/\s/g, ''), 'شماره شبای ' + a.bank + ' کپی شد'); break; }
-    case 'openSheet': openSheet(el.dataset.type, null); break;
+    case 'openSheet': openSheet(el.dataset.type, el.dataset.account || null); break;
     case 'closeSheet': closeSheet(); break;
     case 'pickType': pickType(el.dataset.value); break;
     case 'pickAccount': pickAccount(id); break;
@@ -381,7 +381,8 @@ function handleAction(action, el) {
     case 'micSensSet': { const v = el.dataset.value; if (['low', 'normal', 'high'].indexOf(v) > -1) { hintsOf().micSens = v; save(); render(); } break; }
     case 'micPauseSet': { const v = el.dataset.value; if (['fast', 'normal', 'long'].indexOf(v) > -1) { hintsOf().micPause = v; save(); render(); } break; }
     case 'micAccSet': { const v = el.dataset.value; if (['fast', 'balanced', 'strict'].indexOf(v) > -1) { hintsOf().micAcc = v; save(); render(); } break; }
-    case 'micReset': { const H = hintsOf(); H.micSens = 'normal'; H.micPause = 'normal'; H.micAcc = 'balanced'; save(); toast('تنظیمات میکروفن به پیش‌فرض برگشت'); render(); break; }
+    case 'micStopModeSet': { const v = el.dataset.value; if (['auto', 'manual', 'hold'].indexOf(v) > -1) { hintsOf().micStopMode = v; save(); render(); } break; }
+    case 'micReset': { const H = hintsOf(); H.micSens = 'normal'; H.micPause = 'normal'; H.micAcc = 'balanced'; H.micStopMode = 'auto'; save(); toast('تنظیمات میکروفن به پیش‌فرض برگشت'); render(); break; }
     case 'toggleSettingsSnaps': state.settingsUi.snapsOpen = !state.settingsUi.snapsOpen; render(); break;
     case 'toggleSmsGuide': state.settingsUi.smsTipOpen = !state.settingsUi.smsTipOpen; render(); break;
     case 'voiceDownload': voicePackDownload({ mirror: el.dataset.value === 'mirror' }); break;
@@ -392,7 +393,7 @@ function handleAction(action, el) {
     case 'slangSet': { const H = hintsOf(); const v = +el.dataset.value; H.slang = [1, 1000, 1000000].indexOf(v) > -1 ? v : null; H.sv = {}; save(); render(); break; }
     case 'assistForget': {
       const H = hintsOf();
-      const kept = { engine: H.engine, micSens: H.micSens, micPause: H.micPause, micAcc: H.micAcc };
+      const kept = { engine: H.engine, micSens: H.micSens, micPause: H.micPause, micAcc: H.micAcc, micStopMode: H.micStopMode };
       state.hints = Object.assign(cleanHints(null), kept);
       save(); toast('یادگیری دستیار پاک شد'); render(); break;
     }
@@ -457,7 +458,12 @@ function patchSheetLive() {
   const val = storeAmt(s.amount);
   const acc = state.accounts.find((a) => a.id === s.accountId);
   const ov = document.getElementById('sh-over');
-  if (ov) ov.style.display = (TYPES[s.type].sign < 0 && acc && val > acc.balance) ? '' : 'none';
+  if (ov) {
+    const isSale = s.type === 'فروش';
+    const cost = isSale ? storeAmt(s.costPrice) : 0;
+    const over = acc && ((TYPES[s.type].sign < 0 && val > acc.balance) || (isSale && cost > acc.balance));
+    ov.style.display = over ? '' : 'none';
+  }
   const pr = document.getElementById('sh-profit');
   if (pr) {
     const cost = storeAmt(s.costPrice);
@@ -525,9 +531,18 @@ document.addEventListener('change', (e) => {
   }
 });
 
-// Drag a sheet down by its handle/title to dismiss it (iOS sheets / Apple Maps)
+// Drag a sheet down by its handle/title to dismiss it (iOS sheets / Apple Maps) & Hold-to-Talk mic binding
 let _drag = null;
+let _holdMicId = null;
 document.addEventListener('pointerdown', (e) => {
+  const micBtn = e.target.closest('#chat-mic');
+  if (micBtn && typeof voiceMicStopMode === 'function' && voiceMicStopMode() === 'hold' && typeof voiceHoldStart === 'function') {
+    e.preventDefault();
+    _holdMicId = e.pointerId;
+    try { micBtn.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+    voiceHoldStart();
+    return;
+  }
   const grip = e.target.closest('.overlay:not(.leaving) .sheet > .handle, .overlay:not(.leaving) .sheet > .sheet-title');
   if (!grip || e.target.closest('button, input, textarea, select')) return;
   const sheet = grip.parentElement;
@@ -544,6 +559,10 @@ document.addEventListener('pointermove', (e) => {
   if (_drag.scrim) _drag.scrim.style.opacity = String(Math.max(0.2, 1 - Math.max(0, _drag.dy) / 400));
 });
 function endDrag(e) {
+  if (_holdMicId != null && e && e.pointerId === _holdMicId) {
+    _holdMicId = null;
+    if (typeof voiceHoldEnd === 'function') voiceHoldEnd(e.type === 'pointercancel');
+  }
   if (!_drag || (e && e.pointerId !== _drag.id)) return;
   const d = _drag; _drag = null;
   const v = d.dy / Math.max(1, performance.now() - d.t0);
@@ -560,6 +579,9 @@ function endDrag(e) {
 }
 document.addEventListener('pointerup', endDrag);
 document.addEventListener('pointercancel', endDrag);
+document.addEventListener('contextmenu', (e) => {
+  if (e.target && e.target.closest && e.target.closest('#chat-mic.hold-mode')) e.preventDefault();
+});
 
 document.addEventListener('change', (e) => {
   const el = e.target.closest('[data-action-change]');
@@ -567,6 +589,7 @@ document.addEventListener('change', (e) => {
   if (el.getAttribute('data-action-change') === 'restoreBackup') {
     const file = el.files && el.files[0];
     restoreBackupFile(file);
+    el.value = '';
   }
 });
 
@@ -637,6 +660,7 @@ function init() {
   setupPwa();
   voiceCrashCheck();
   voicePackCheck();
+  if (typeof voiceCloudCheck === 'function') voiceCloudCheck();
   applyTheme();
   // iOS nav-bar feel: the top bar picks up a hairline + blur once content scrolls under it
   const contentEl = document.getElementById('content');

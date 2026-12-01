@@ -49,7 +49,7 @@ function activePeopleFilterCount() {
   return (s.status !== 'همه' ? 1 : 0) + (s.role !== 'همه' ? 1 : 0) + (s.sort !== 'recent' ? 1 : 0) + (s.archived ? 1 : 0);
 }
 function normPeopleText(s) {
-  return latinDigits(s || '').replace(/[يى]/g, 'ی').replace(/ك/g, 'ک').replace(/ة/g, 'ه').trim().toLowerCase();
+  return latinDigits(s || '').replace(/\u200c+/g, ' ').replace(/[يى]/g, 'ی').replace(/ك/g, 'ک').replace(/ة/g, 'ه').replace(/\s+/g, ' ').trim().toLowerCase();
 }
 function filteredPeople() {
   const s = state.peopleUi || peopleFilterDefaults();
@@ -272,7 +272,7 @@ function sanitizeBooks(d) {
 // What the assistant remembers, plain data only, capped: sender→party (cp), word→category (cat), party→usual category/note/amount (pt),
 // how «تومن» is meant (slang / sv votes) and the voice engine choice
 function cleanHints(h) {
-  const out = { cp: {}, cat: {}, pt: {}, slang: null, sv: {}, engine: 'auto', micSens: 'normal', micPause: 'normal', micAcc: 'balanced' };
+  const out = { cp: {}, cat: {}, pt: {}, slang: null, sv: {}, engine: 'auto', micSens: 'normal', micPause: 'normal', micAcc: 'balanced', micStopMode: 'auto' };
   if (!h || typeof h !== 'object') return out;
   if (h.cp && typeof h.cp === 'object') {
     Object.keys(h.cp).slice(-200).forEach((k) => { if (k.length < 80 && typeof h.cp[k] === 'string' && SAFE_ID.test(h.cp[k])) out.cp[k] = h.cp[k]; });
@@ -294,6 +294,7 @@ function cleanHints(h) {
   if (['low', 'normal', 'high'].indexOf(h.micSens) > -1) out.micSens = h.micSens;
   if (['fast', 'normal', 'long'].indexOf(h.micPause) > -1) out.micPause = h.micPause;
   if (['fast', 'balanced', 'strict'].indexOf(h.micAcc) > -1) out.micAcc = h.micAcc;
+  if (['auto', 'manual', 'hold'].indexOf(h.micStopMode) > -1) out.micStopMode = h.micStopMode;
   return out;
 }
 function sanitizeNotifs(list) {
@@ -371,6 +372,18 @@ function applyBooks(d) {
   const b = sanitizeBooks(d);
   state.accounts = b.accounts; state.people = b.people; state.txs = b.txs;
   state.currency = b.currency || state.currency;
+  const live = b.accounts.filter((a) => !a.archived);
+  const firstAcc = live[0] || b.accounts[0] || null;
+  if (!live.some((a) => a.id === state.activeAccId)) {
+    state.activeAccId = firstAcc ? firstAcc.id : null;
+  }
+  state.homeSlide = Math.max(0, live.findIndex((a) => a.id === state.activeAccId));
+  if (typeof txDefaults === 'function') state.tx = txDefaults();
+  if (typeof peopleFilterDefaults === 'function') state.peopleUi = peopleFilterDefaults();
+  state.currentPersonId = null;
+  state.currentAccountId = null;
+  state.detail = { open: false, id: null, confirmDelete: false };
+  state.statement = { open: false, personId: null };
   recalc(); save();
   go('home');
   return b.dropped;
@@ -603,8 +616,13 @@ function commitTx(tx, editingId) {
   recalc(); save();
 }
 function removeTxById(id) {
+  const target = state.txs.find((t) => t.id === id);
   const before = state.txs.length;
-  state.txs = state.txs.filter((t) => t.id !== id && t.autoFor !== id);
+  let next = state.txs.filter((t) => t.id !== id && t.autoFor !== id);
+  if (target && target.autoFor) {
+    next = next.map((t) => (t.id === target.autoFor && t.type === 'فروش' ? { ...t, paid: false } : t));
+  }
+  state.txs = next;
   const hadAuto = state.txs.length < before - 1;
   recalc(); save();
   return hadAuto;
